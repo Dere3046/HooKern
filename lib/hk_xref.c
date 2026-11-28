@@ -69,7 +69,7 @@ unsigned long hk_unwrap_trampoline_depth(unsigned long addr, unsigned int max_ho
 	}
 
 	for (hops = 0; hops < max_hops; hops++) {
-		if (!addr || !hk_ker_addr_ok(addr) || (addr & 3)) {
+		if (!addr || !hk_addr_valid(addr) || (addr & 3)) {
 			return addr;
 		}
 
@@ -92,7 +92,7 @@ unsigned long hk_unwrap_trampoline_depth(unsigned long addr, unsigned int max_ho
 		if (hk_insn_is_b(insn0)) {
 			off = hk_insn_decode_imm26(insn0);
 			next = (unsigned long)((s64)pc + off);
-			if (next == addr || !hk_ker_addr_ok(next) || (next & 3)) {
+			if (next == addr || !hk_addr_valid(next) || (next & 3)) {
 				break;
 			}
 			for (i = 0; i <= hops; i++) {
@@ -109,11 +109,11 @@ unsigned long hk_unwrap_trampoline_depth(unsigned long addr, unsigned int max_ho
 			if (copy_from_kernel_nofault(&insn1, (const void *)(pc + 4), sizeof(insn1)) == 0) {
 				if (insn1 == HK_INSN_BR_X16) {
 					lit_addr = (unsigned long)((s64)pc + hk_insn_decode_imm19(insn0));
-					if ((lit_addr & 7) == 0 && hk_ker_addr_ok(lit_addr)) {
+					if ((lit_addr & 7) == 0 && hk_addr_valid(lit_addr)) {
 						lit_val = 0;
 						if (copy_from_kernel_nofault(&lit_val, (const void *)lit_addr, sizeof(lit_val)) == 0) {
 							if (lit_val && lit_val != addr &&
-							    hk_ker_addr_ok(lit_val) && (lit_val & 3) == 0) {
+							    hk_addr_valid(lit_val) && (lit_val & 3) == 0) {
 								for (i = 0; i <= hops; i++) {
 									if (visited[i] == lit_val) {
 										return lit_val;
@@ -204,7 +204,7 @@ int hk_probe_call_site(struct hk_call_site *site)
 		return -EINVAL;
 	}
 
-	if (!hk_ker_addr_ok(site->caller_addr) || !hk_ker_addr_ok(site->callee_addr)) {
+	if (!hk_addr_valid(site->caller_addr) || !hk_addr_valid(site->callee_addr)) {
 		site->state = HK_CALL_STATE_ERROR;
 		return -EINVAL;
 	}
@@ -254,7 +254,7 @@ int hk_probe_call_site(struct hk_call_site *site)
 			site->state = HK_CALL_STATE_TAIL;
 			return 0;
 		}
-		if (!hk_ker_addr_ok(unwrapped_caller) || (unwrapped_caller & 3)) {
+		if (!hk_addr_valid(unwrapped_caller) || (unwrapped_caller & 3)) {
 			site->state = HK_CALL_STATE_ERROR;
 			return -EINVAL;
 		}
@@ -286,7 +286,7 @@ int hk_probe_call_site(struct hk_call_site *site)
 	if (!has_explicit_bound) {
 		next = hk_resolve_next(site->caller_addr);
 		if (next && next > site->caller_addr &&
-		    (next & 3) == 0 && hk_ker_addr_ok(next)) {
+		    (next & 3) == 0 && hk_addr_valid(next)) {
 			next_words = (next - site->caller_addr) / 4;
 			if (next_words < limit) {
 				limit = next_words;
@@ -327,7 +327,7 @@ int hk_probe_call_site(struct hk_call_site *site)
 		}
 
 		fwd = decode_forward_branch(insn, cur_addr);
-		if (fwd > max_forward_pc && hk_ker_addr_ok(fwd)) {
+		if (fwd > max_forward_pc && hk_addr_valid(fwd)) {
 			max_forward_pc = fwd;
 		}
 

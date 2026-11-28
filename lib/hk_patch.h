@@ -7,6 +7,7 @@
 #define LKMHOOK_HK_PATCH_H
 
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/types.h>
 
 #define HK_PATCH_INSNS_MAX 32
@@ -121,7 +122,7 @@ struct hk_route {
  * table and answers what it found. a protection this library has no name for shows
  * up as a false in the record, which is the honest answer to a caller that wanted
  * to know whether its own route stands a chance. the breakpoint gates are a
- * question of their own, hk_kprobe_check_at, so a caller that wants both asks both
+ * question of their own, hk_kprobe_probe_gates, so a caller that wants both asks both
  */
 int hk_route_probe(unsigned long addr, struct hk_route *out);
 bool hk_va_maps(unsigned long va, unsigned long pa);
@@ -154,26 +155,31 @@ struct hk_patch_set {
 	struct list_head hooks;
 	struct list_head list;
 	unsigned int count;
+	const struct hk_write *write;
 };
 
 /*
- * the transaction writes through the path hk_init was configured with, one word
- * at a time, and a hook carries no mode of its own
+ * the transaction writes through the path hk_env_init or hk_patch_set_writer
+ * configured, one word at a time, and a hook carries no mode of its own
  */
 void hk_patch_set_init(struct hk_patch_set *set);
+void hk_patch_set_writer(struct hk_patch_set *set, const struct hk_write *w);
 void hk_patch_set_release(struct hk_patch_set *set);
 int hk_patch_prepare(struct hk_patch_set *set, struct hk_patch_hook *hook);
 int hk_patch_commit(struct hk_patch_set *set);
+int hk_patch_commit_by(struct hk_patch_set *set, const struct hk_write *w);
 int hk_patch_rollback(struct hk_patch_set *set);
+int hk_patch_rollback_by(struct hk_patch_set *set, const struct hk_write *w);
 unsigned int hk_patch_set_count(const struct hk_patch_set *set);
 
 /*
  * the configured path for one unsigned long, which is what a table entry needs
  */
 int hk_patch_write(void *dst, unsigned long val);
+int hk_patch_write_by(void *dst, unsigned long val, const struct hk_write *w);
 
 /*
- * called by hk_init, not by consumers: resolve what the primitives need, in
+ * called by hk_env_init, not by consumers: resolve what the primitives need, in
  * process context, and record the configured write path
  */
 /*

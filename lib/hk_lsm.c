@@ -30,6 +30,20 @@ static LIST_HEAD(hk_lsm_tracked);
 static struct hk_lsm_layout g_layout_store;
 static const struct hk_lsm_layout *g_layout;
 static int hk_lsm_count;
+static bool g_lsm_exit_reg;
+
+static struct hk_exit_ops g_lsm_exit_ops = {
+	.exit = hk_lsm_exit,
+	.pending = hk_lsm_pending,
+};
+
+static void hk_lsm_ensure_exit(void)
+{
+	if (g_lsm_exit_reg)
+		return;
+	g_lsm_exit_reg = true;
+	hk_exit_register(&g_lsm_exit_ops);
+}
 
 static unsigned long hk_lsm_resolve_one(const char *name)
 {
@@ -176,12 +190,19 @@ static void hk_lsm_untrack(struct hk_lsm_hook *hook)
 	}
 }
 
-static int hk_lsm_patch_slot(void **slot, void *value)
+static int hk_lsm_patch_slot(const struct hk_lsm_hook *hook, void **slot,
+			     void *value)
 {
 	void *patched = value;
 	int ret;
 
-	ret = hk_write_text(slot, &patched, sizeof(patched));
+	if (!slot || !hk_slot_addr_ok(slot))
+		return -EINVAL;
+	if (hook && hook->has_writer)
+		ret = hk_write_run(slot, &patched, sizeof(patched),
+				   &hook->writer);
+	else
+		ret = hk_write_text(slot, &patched, sizeof(patched));
 	if (!ret)
 		smp_wmb();
 	return ret;
@@ -434,8 +455,10 @@ int hk_lsm_hook(struct hk_lsm_hook *hook)
 		}
 		active_addr = hk_lsm_resolve("lsm_active_cnt");
 		if (active_addr) {
-			active_cnt = *(u32 *)active_addr;
-			if (!active_cnt || active_cnt > 20) {
+			if (copy_from_kernel_nofault(&active_cnt,
+						     (void *)active_addr,
+						     sizeof(active_cnt)) ||
+			    !active_cnt || active_cnt > 20) {
 				ret = -EINVAL;
 				goto out_unlock;
 			}
@@ -506,15 +529,23 @@ int hk_lsm_hook(struct hk_lsm_hook *hook)
 		}
 	}
 
+	void *prev_orig = hook->original;
+
+	hk_lsm_ensure_exit();
+
 	ret = hk_lsm_track(hook);
 	if (ret)
 		goto out_unlock;
 
+	hook->entry = selected_entry;
+	hook->scall = selected_scall;
+	hook->original = selected_origin;
+	smp_wmb();
+
 	if (selected_entry == (struct security_hook_list *)&hook->ours) {
-		smp_wmb();
-		ret = hk_lsm_patch_slot(selected_slot, &hook->ours.node);
+		ret = hk_lsm_patch_slot(hook, selected_slot, &hook->ours.node);
 	} else {
-		ret = hk_lsm_patch_slot(selected_slot, hook->replacement);
+		ret = hk_lsm_patch_slot(hook, selected_slot, hook->replacement);
 	}
 	if (ret) {
 		ret = -EFAULT;
@@ -523,7 +554,7 @@ int hk_lsm_hook(struct hk_lsm_hook *hook)
 	if (selected_scall &&
 	    hk_lsm_update_scall(selected_scall, scall_key_off, scall_tramp_off,
 				hook->replacement)) {
-		hk_lsm_patch_slot(selected_slot, selected_origin);
+		hk_lsm_patch_slot(hook, selected_slot, selected_origin);
 		ret = -EFAULT;
 		goto out_untrack;
 	}
@@ -532,13 +563,13 @@ int hk_lsm_hook(struct hk_lsm_hook *hook)
 				     ((char *)selected_scall +
 				      scall_active_off));
 
-	hook->entry = selected_entry;
-	hook->scall = selected_scall;
-	hook->original = selected_origin;
-	pr_info("[lkmhook] lsm patched %s\n", hook->head_name);
+	hk_log(HK_LOG_INFO, "lsm patched %s\n", hook->head_name);
 	goto out_unlock;
 
 out_untrack:
+	hook->entry = NULL;
+	hook->scall = NULL;
+	hook->original = prev_orig;
 	hk_lsm_untrack(hook);
 
 out_unlock:
@@ -649,10 +680,12 @@ int hk_lsm_insert(struct hk_lsm_hook *hook)
 	static_branch_enable(*(struct static_key_false **)
 			     ((char *)scall + scall_active_off));
 
+	hk_lsm_ensure_exit();
+
 	hook->entry = entry;
 	hook->scall = scall;
 	hook->inserted = true;
-	pr_info("[lkmhook] lsm inserted %s\n", hook->head_name);
+	hk_log(HK_LOG_INFO, "lsm inserted %s\n", hook->head_name);
 	goto out_unlock;
 
 out_untrack:
@@ -687,12 +720,12 @@ static void hk_lsm_remove_inserted(struct hk_lsm_hook *hook)
 	hook->entry = NULL;
 	hook->scall = NULL;
 	hook->inserted = false;
-	pr_info("[lkmhook] lsm inserted removed %s\n",
-		hook->head_name ?: "unknown");
+	hk_log(HK_LOG_INFO, "lsm inserted removed %s\n",
+	       hook->head_name ?: "unknown");
 }
 
 /* the caller holds the lock */
-static void hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
+static int hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 {
 	size_t hook_off;
 	void **slot;
@@ -701,9 +734,11 @@ static void hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 	size_t scall_key_off = 0;
 	size_t scall_tramp_off = 0;
 
+	if (!hook)
+		return -EINVAL;
 	if (hook->inserted) {
 		hk_lsm_remove_inserted(hook);
-		return;
+		return 0;
 	}
 
 	hook_off = hook->hook_offset;
@@ -712,12 +747,10 @@ static void hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 	hk_lsm_off("lsm_static_call", "key", &scall_key_off);
 	hk_lsm_off("lsm_static_call", "trampoline", &scall_tramp_off);
 
-	if (!hook->entry) {
-		return;
-	}
+	if (!hook->entry)
+		return -ENOENT;
 	is_ours = hook->entry == (struct security_hook_list *)&hook->ours;
 	restore = hook->original;
-	/* a hook that went in through a static call says so with this field */
 	if (hook->scall)
 		slot = (void **)((char *)hook->entry + hook_off);
 	else if (is_ours) {
@@ -728,34 +761,34 @@ static void hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 	}
 
 	if (!slot) {
-		pr_warn("[lkmhook] lsm restore missing slot %s\n",
-			hook->head_name ?: "unknown");
-		return;
+		hk_log(HK_LOG_WARN, "lsm restore missing slot %s\n",
+		       hook->head_name ?: "unknown");
+		return -EFAULT;
 	}
 
-	if (hk_lsm_patch_slot(slot, restore)) {
-		pr_warn("[lkmhook] lsm restore failed %s\n",
-			hook->head_name ?: "unknown");
-		return;
+	if (hk_lsm_patch_slot(hook, slot, restore)) {
+		hk_log(HK_LOG_WARN, "lsm restore failed %s\n",
+		       hook->head_name ?: "unknown");
+		return -EIO;
 	}
 
 	if (is_ours && restore) {
 		struct hlist_node *next = (struct hlist_node *)restore;
 
-		if (hk_lsm_patch_slot((void **)&next->pprev,
+		if (hk_lsm_patch_slot(hook, (void **)&next->pprev,
 				      hook->ours.node.pprev)) {
-			hk_lsm_patch_slot(slot, &hook->ours.node);
-			pr_warn("[lkmhook] lsm restore failed %s\n",
-				hook->head_name ?: "unknown");
-			return;
+			hk_lsm_patch_slot(hook, slot, &hook->ours.node);
+			hk_log(HK_LOG_WARN, "lsm restore failed %s\n",
+			       hook->head_name ?: "unknown");
+			return -EIO;
 		}
 	}
 
 	if (hook->scall &&
 	    hk_lsm_update_scall(hook->scall, scall_key_off, scall_tramp_off,
 				hook->original)) {
-		hk_lsm_patch_slot(slot, hook->replacement);
-		return;
+		hk_lsm_patch_slot(hook, slot, hook->replacement);
+		return -EIO;
 	}
 
 	synchronize_rcu();
@@ -766,15 +799,60 @@ static void hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 	hk_lsm_untrack(hook);
 	hook->entry = NULL;
 	hook->scall = NULL;
-	pr_info("[lkmhook] lsm restored %s\n", hook->head_name ?: "unknown");
+	hk_log(HK_LOG_INFO, "lsm restored %s\n", hook->head_name ?: "unknown");
+	return 0;
 }
 
+int hk_lsm_install(struct hk_lsm_hook *hook, const struct hk_lsm_cfg *cfg)
+{
+	struct hk_lsm_cfg in;
+	int ret;
 
+	if (!hook || !cfg)
+		return -EINVAL;
+	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
+	if (ret)
+		return ret;
+	if (!in.head_name || !in.replacement ||
+	    (!in.target_name && !in.target_addr))
+		return -EINVAL;
+
+	memset(hook, 0, sizeof(*hook));
+	hook->head_name = in.head_name;
+	hook->target_name = in.target_name ? in.target_name : "";
+	hook->original = (void *)in.target_addr;
+	hook->replacement = in.replacement;
+	hook->offset = in.offset;
+	if (in.write) {
+		hook->has_writer = true;
+		hook->writer = *in.write;
+	}
+	if (in.insert)
+		return hk_lsm_insert(hook);
+	return hk_lsm_hook(hook);
+}
+
+int hk_lsm_remove(struct hk_lsm_hook *hook)
+{
+	int ret;
+
+	if (!hook)
+		return -EINVAL;
+	mutex_lock(&hk_lsm_lock);
+	ret = hk_lsm_unhook_locked(hook);
+	mutex_unlock(&hk_lsm_lock);
+	return ret;
+}
+
+unsigned int hk_lsm_pending(void)
+{
+	return (unsigned int)READ_ONCE(hk_lsm_count);
+}
+
+#ifndef HK_NO_COMPAT
 void hk_lsm_unhook(struct hk_lsm_hook *hook)
 {
-	mutex_lock(&hk_lsm_lock);
-	hk_lsm_unhook_locked(hook);
-	mutex_unlock(&hk_lsm_lock);
+	(void)hk_lsm_remove(hook);
 }
 
 int hk_lsm_register(struct hk_lsm_hook *hook)
@@ -786,20 +864,18 @@ void hk_lsm_unregister(struct hk_lsm_hook *hook)
 {
 	hk_lsm_unhook(hook);
 }
+#endif
 
 int hk_lsm_init(const struct hk_lsm_layout *layout)
 {
-	/*
-	 * the layout is copied, a caller that names one on its stack keeps the
-	 * installs working after the frame is gone
-	 */
+	hk_lsm_ensure_exit();
 	if (layout) {
 		g_layout_store = *layout;
 		g_layout = &g_layout_store;
 	} else {
 		g_layout = NULL;
 	}
-	pr_info("[lkmhook] lsm init tracked=%d\n", READ_ONCE(hk_lsm_count));
+	hk_log(HK_LOG_INFO, "lsm init tracked=%d\n", READ_ONCE(hk_lsm_count));
 	return 0;
 }
 
@@ -810,7 +886,7 @@ void hk_lsm_exit(void)
 
 	mutex_lock(&hk_lsm_lock);
 	list_for_each_entry_safe(track, tmp, &hk_lsm_tracked, list)
-		hk_lsm_unhook_locked(track->hook);
+		(void)hk_lsm_unhook_locked(track->hook);
 	mutex_unlock(&hk_lsm_lock);
 	g_layout = NULL;
 }

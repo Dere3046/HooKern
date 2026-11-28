@@ -56,6 +56,15 @@
 #define HK_INSN_STP_FP_LR_OFF_MASK	0xFFC0FFFFu
 #define HK_INSN_STP_FP_LR_OFF_VAL	0xA9007BFDu
 
+#define HK_ENTRY_F_READABLE		(1U << 0)
+#define HK_ENTRY_F_FAULT		(1U << 1)
+#define HK_ENTRY_F_BTI			(1U << 2)
+#define HK_ENTRY_F_PAC			(1U << 3)
+#define HK_ENTRY_F_THUNK		(1U << 4)
+#define HK_ENTRY_F_SHORT		(1U << 5)
+#define HK_ENTRY_F_PATCHSITE		(1U << 6)
+#define HK_ENTRY_F_HOOKED		(1U << 7)
+
 static inline bool hk_insn_is_b(u32 insn)
 {
 	return (insn & HK_INSN_B_MASK) == HK_INSN_B_VAL;

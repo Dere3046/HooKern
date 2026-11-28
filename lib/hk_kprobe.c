@@ -79,7 +79,7 @@ static __nocfi bool call_core_text(unsigned long addr)
 
 	fn = (core_text_fn)hk_resolve("core_kernel_text");
 	if (!fn)
-		return hk_ker_addr_ok(addr);
+		return hk_addr_valid(addr);
 	return fn(addr);
 }
 
@@ -105,36 +105,76 @@ static __nocfi unsigned long call_ftrace_location(unsigned long addr)
 	return fn ? fn(addr) : 0;
 }
 
-/*
- * the address gates of register_kprobe in its own order. every one of them
- * comes back as -EINVAL, so the caller has to be told which one fired
- */
+void hk_kprobe_probe_gates(unsigned long addr, const char *sym,
+			   u32 *gates_out, enum hk_kprobe_state *state_out,
+			   const char **reason_out)
+{
+	u32 gates = 0;
+	enum hk_kprobe_state st = HK_KPROBE_OK;
+	const char *rsn = "no address gate matched";
+
+	if (!hk_addr_valid(addr)) {
+		gates |= HK_KP_F_NOT_KERNEL;
+	} else {
+		if (addr & 3)
+			gates |= HK_KP_F_UNALIGNED;
+		if (call_core_text(addr))
+			gates |= HK_KP_F_KERNEL_TEXT;
+		if (call_module_text(addr))
+			gates |= HK_KP_F_MODULE_TEXT;
+		if (call_within_blacklist(addr))
+			gates |= HK_KP_F_BLACKLISTED;
+#ifndef CONFIG_KPROBES_ON_FTRACE
+		if (call_ftrace_location(addr) == addr)
+			gates |= HK_KP_F_FTRACE;
+#endif
+	}
+	if (sym && (str_has_prefix(sym, "__cfi_") ||
+		    str_has_prefix(sym, "__pfx_")))
+		gates |= HK_KP_F_CFI_PREFIX;
+
+	if (gates & HK_KP_F_CFI_PREFIX) {
+		st = HK_KPROBE_UNSUPPORTED;
+		rsn = "cfi preamble symbol";
+	} else if (gates & HK_KP_F_NOT_KERNEL) {
+		st = HK_KPROBE_UNSUPPORTED;
+		rsn = "not a kernel address";
+	} else if (gates & HK_KP_F_UNALIGNED) {
+		st = HK_KPROBE_UNSUPPORTED;
+		rsn = "unaligned address";
+	} else if (!(gates & (HK_KP_F_KERNEL_TEXT | HK_KP_F_MODULE_TEXT))) {
+		st = HK_KPROBE_UNSUPPORTED;
+		rsn = "not kernel text";
+	} else if (gates & HK_KP_F_BLACKLISTED) {
+		st = HK_KPROBE_BLACKLISTED;
+		rsn = "kprobe blacklist, clear with hk_kprobe_clear_blacklist";
+	} else if (gates & HK_KP_F_FTRACE) {
+		st = HK_KPROBE_PATCHSITE;
+		rsn = "ftrace call site";
+	}
+
+	if (gates_out)
+		*gates_out = gates;
+	if (state_out)
+		*state_out = st;
+	if (reason_out)
+		*reason_out = rsn;
+}
+
 static __nocfi enum hk_kprobe_state hk_kprobe_gate_addr(unsigned long a,
 							const char **reason)
 {
-	if (!call_text_addr(a)) {
-		*reason = "not kernel text";
-		return HK_KPROBE_UNSUPPORTED;
-	}
-	if (call_within_blacklist(a)) {
-		*reason = "kprobe blacklist, clear with hk_kprobe_clear_blacklist";
-		return HK_KPROBE_BLACKLISTED;
-	}
-#ifndef CONFIG_KPROBES_ON_FTRACE
-	/* arm64 never selects it, there a recorded call site is refused */
-	if (call_ftrace_location(a) == a) {
-		*reason = "ftrace call site";
-		return HK_KPROBE_PATCHSITE;
-	}
-#endif
-	*reason = "no address gate matched";
-	return HK_KPROBE_OK;
+	enum hk_kprobe_state st;
+
+	hk_kprobe_probe_gates(a, NULL, NULL, &st, reason);
+	return st;
 }
 
 static __nocfi enum hk_kprobe_state hk_kprobe_gate(const char *sym,
 						   unsigned long *addr,
 						   const char **reason)
 {
+	enum hk_kprobe_state st;
 	unsigned long a;
 
 	a = *sym ? hk_resolve(sym) : 0;
@@ -144,14 +184,11 @@ static __nocfi enum hk_kprobe_state hk_kprobe_gate(const char *sym,
 		return HK_KPROBE_UNRESOLVED;
 	}
 	*addr = a;
-
-	if (str_has_prefix(sym, "__cfi_") || str_has_prefix(sym, "__pfx_")) {
-		*reason = "cfi preamble symbol";
-		return HK_KPROBE_UNSUPPORTED;
-	}
-	return hk_kprobe_gate_addr(a, reason);
+	hk_kprobe_probe_gates(a, sym, NULL, &st, reason);
+	return st;
 }
 
+#ifndef HK_NO_COMPAT
 int hk_kprobe_check(const char *sym, struct hk_kprobe_report *out)
 {
 	if (!sym || !out)
@@ -172,8 +209,8 @@ int hk_kprobe_check_at(unsigned long addr, struct hk_kprobe_report *out)
 	out->state = hk_kprobe_gate_addr(addr, &out->reason);
 	return 0;
 }
+#endif
 
-/* an address and a symbol read the same in a log, one of them is just longer */
 static void hk_kprobe_label(const struct hk_kprobe *h, char *buf, size_t len)
 {
 	if (h->kp.symbol_name)
@@ -182,34 +219,31 @@ static void hk_kprobe_label(const struct hk_kprobe *h, char *buf, size_t len)
 		snprintf(buf, len, "0x%lx", (unsigned long)h->kp.addr);
 }
 
-/* a refused install names the symbol and the gate, never a bare errno */
 static void hk_kprobe_fail(const char *label, int ret,
 			   const struct hk_kprobe_report *rep)
 {
-	pr_warn("[lkmhook] kprobe %s failed %d %s\n", label, ret, rep->reason);
+	hk_log(HK_LOG_WARN, "kprobe %s failed %d %s\n", label, ret,
+	       rep->reason);
 }
 
-/*
- * the gate is asked only after the kernel refused, so a successful install costs
- * no resolver walk, and the label is the symbol for one route and the address for
- * the other because that is all either of them has
- */
 static void hk_kprobe_fail_route(const struct hk_kprobe *h, int ret)
 {
 	struct hk_kprobe_report rep;
 	char label[48];
 
 	hk_kprobe_label(h, label, sizeof(label));
+	memset(&rep, 0, sizeof(rep));
 	if (h->kp.symbol_name) {
-		if (!hk_kprobe_check(h->kp.symbol_name, &rep))
-			hk_kprobe_fail(label, ret, &rep);
+		rep.state = hk_kprobe_gate(h->kp.symbol_name, &rep.addr,
+					   &rep.reason);
+		hk_kprobe_fail(label, ret, &rep);
 		return;
 	}
-	if (!hk_kprobe_check_at((unsigned long)h->kp.addr, &rep))
-		hk_kprobe_fail(label, ret, &rep);
+	rep.addr = (unsigned long)h->kp.addr;
+	rep.state = hk_kprobe_gate_addr(rep.addr, &rep.reason);
+	hk_kprobe_fail(label, ret, &rep);
 }
 
-/* an unregistered probe on module text is a use after free, say so */
 static int hk_kprobe_drop(struct hk_kprobe *h)
 {
 	char label[48];
@@ -218,12 +252,12 @@ static int hk_kprobe_drop(struct hk_kprobe *h)
 		return 0;
 
 	hk_kprobe_label(h, label, sizeof(label));
-	pr_warn("[lkmhook] kprobe %s left registered, unregister_kprobe unresolved\n",
-		label);
+	hk_log(HK_LOG_WARN,
+	       "kprobe %s left registered, unregister_kprobe unresolved\n",
+	       label);
 	return -ENODATA;
 }
 
-/* allocate the node, register and track: the two installs differ in one field */
 static int hk_kprobe_add(struct hk_kprobe *h, unsigned long addr)
 {
 	struct hk_kprobe_node *node;
@@ -234,8 +268,8 @@ static int hk_kprobe_add(struct hk_kprobe *h, unsigned long addr)
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node) {
 		hk_kprobe_label(h, label, sizeof(label));
-		pr_warn("[lkmhook] kprobe %s failed -ENOMEM, no tracking node\n",
-			label);
+		hk_log(HK_LOG_WARN,
+		       "kprobe %s failed -ENOMEM, no tracking node\n", label);
 		return -ENOMEM;
 	}
 
@@ -253,17 +287,12 @@ static int hk_kprobe_add(struct hk_kprobe *h, unsigned long addr)
 	spin_unlock_irqrestore(&g_kprobe_lock, flags);
 
 	hk_kprobe_label(h, label, sizeof(label));
-	pr_info("[lkmhook] kprobe %s @ 0x%lx\n", label, h->orig);
+	hk_log(HK_LOG_INFO, "kprobe %s @ 0x%lx\n", label, h->orig);
 	return 0;
 }
 
-/*
- * the caller named a landing rule, so the address the kernel would have used is
- * resolved here and handed to it once. a handle without one keeps the kernel's own
- * lookup and takes no new path
- */
-static int hk_kprobe_adjust_route(struct hk_kprobe *h, const char *sym,
-				  unsigned long *requested)
+static __nocfi int hk_kprobe_adjust_route(struct hk_kprobe *h, const char *sym,
+					  unsigned long *requested)
 {
 	unsigned long addr;
 	unsigned long out;
@@ -280,6 +309,8 @@ static int hk_kprobe_adjust_route(struct hk_kprobe *h, const char *sym,
 	ret = h->adjust(addr, h->arg, &out);
 	if (ret)
 		return ret;
+	if (!hk_insn_addr_ok(out))
+		return -EINVAL;
 
 	*requested = addr;
 	h->kp.symbol_name = NULL;
@@ -290,21 +321,14 @@ static int hk_kprobe_adjust_route(struct hk_kprobe *h, const char *sym,
 int hk_kprobe_install(struct hk_kprobe *h, const char *sym,
 		      kprobe_pre_handler_t pre)
 {
-	hk_probe_adjust_fn adjust;
 	unsigned long requested = 0;
-	void *arg;
 	int ret;
 
 	if (!h || !sym || !pre)
 		return -EINVAL;
 
-	/* what the caller named before the call, everything else is set here */
-	adjust = h->adjust;
-	arg = h->arg;
-
-	memset(h, 0, sizeof(*h));
-	h->adjust = adjust;
-	h->arg = arg;
+	memset(&h->kp, 0, sizeof(h->kp));
+	h->orig = 0;
 	h->kp.symbol_name = sym;
 	h->kp.pre_handler = pre;
 
@@ -318,20 +342,14 @@ int hk_kprobe_install(struct hk_kprobe *h, const char *sym,
 int hk_kprobe_install_at(struct hk_kprobe *h, unsigned long addr,
 			 kprobe_pre_handler_t pre)
 {
-	hk_probe_adjust_fn adjust;
 	unsigned long requested = addr;
-	void *arg;
 	int ret;
 
-	if (!h || !addr || !pre)
+	if (!h || !addr || !pre || !hk_insn_addr_ok(addr))
 		return -EINVAL;
 
-	adjust = h->adjust;
-	arg = h->arg;
-
-	memset(h, 0, sizeof(*h));
-	h->adjust = adjust;
-	h->arg = arg;
+	memset(&h->kp, 0, sizeof(h->kp));
+	h->orig = 0;
 	h->kp.addr = (kprobe_opcode_t *)addr;
 	h->kp.pre_handler = pre;
 
@@ -384,7 +402,7 @@ int hk_kprobe_clear_blacklist(void)
 	}
 
 	head = (struct list_head *)hk_resolve("kprobe_blacklist");
-	if (!head || !hk_ker_addr_ok((unsigned long)head)) {
+	if (!head || !hk_addr_valid((unsigned long)head)) {
 		mutex_unlock(&g_blacklist_lock);
 		return -ENOENT;
 	}
@@ -416,7 +434,7 @@ int hk_kprobe_clear_blacklist(void)
 
 	g_blacklist_count = count;
 	g_blacklist_cleared = true;
-	pr_info("[lkmhook] kprobe blacklist cleared %zu entries\n", count);
+	hk_log(HK_LOG_INFO, "kprobe blacklist cleared %zu entries\n", count);
 	mutex_unlock(&g_blacklist_lock);
 	return 0;
 }
@@ -445,7 +463,7 @@ void hk_kprobe_restore_blacklist(void)
 	g_blacklist_saved = NULL;
 	g_blacklist_count = 0;
 	g_blacklist_cleared = false;
-	pr_info("[lkmhook] kprobe blacklist restored\n");
+	hk_log(HK_LOG_INFO, "kprobe blacklist restored\n");
 	mutex_unlock(&g_blacklist_lock);
 }
 

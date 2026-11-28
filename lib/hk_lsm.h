@@ -9,6 +9,8 @@
 #include <linux/lsm_hooks.h>
 #include <linux/types.h>
 
+#include "hk_patch.h"
+
 struct hk_lsm_layout {
 	unsigned long (*resolve)(const char *name);
 	int (*type_by_name)(const char *name, u32 *id);
@@ -38,7 +40,23 @@ struct hk_lsm_hook {
 		u8 raw[64];
 	} ours;
 	int offset;
+	bool has_writer;
+	struct hk_write writer;
 };
+
+struct hk_lsm_cfg {
+	u32 size;
+	u32 flags;
+	const char *head_name;
+	const char *target_name;
+	unsigned long target_addr;
+	void *replacement;
+	int offset;
+	bool insert;
+	const struct hk_write *write;
+};
+
+#define HK_LSM_CFG_INIT { .size = sizeof(struct hk_lsm_cfg) }
 
 /*
  * the head a hook belongs to is found at install time: by name when the consumer
@@ -54,17 +72,24 @@ struct hk_lsm_hook {
 	}
 
 int hk_lsm_init(const struct hk_lsm_layout *layout);
-void hk_lsm_exit(void);
+int hk_lsm_install(struct hk_lsm_hook *hook, const struct hk_lsm_cfg *cfg);
+int hk_lsm_remove(struct hk_lsm_hook *hook);
 int hk_lsm_hook(struct hk_lsm_hook *hook);
-/*
- * the same hook inserted instead of replaced: an own entry takes a free static
- * call slot, every hook the kernel already had keeps running, and the original
- * pointer is not touched. only a kernel with the static call table takes one, the
- * list route has no rcu read section around its walk so a link could not be undone
- */
+/* allocate empty static call slot without modifying existing hooks static call kernels only */
 int hk_lsm_insert(struct hk_lsm_hook *hook);
+
+#ifdef HK_NO_LSM
+static inline void hk_lsm_exit(void) { }
+static inline unsigned int hk_lsm_pending(void) { return 0; }
+#else
+void hk_lsm_exit(void);
+unsigned int hk_lsm_pending(void);
+#endif
+
+#ifndef HK_NO_COMPAT
 void hk_lsm_unhook(struct hk_lsm_hook *hook);
 int hk_lsm_register(struct hk_lsm_hook *hook);
 void hk_lsm_unregister(struct hk_lsm_hook *hook);
+#endif
 
 #endif

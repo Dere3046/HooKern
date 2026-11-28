@@ -4,216 +4,154 @@
  */
 
 #include <linux/errno.h>
-#include <linux/kprobes.h>
+#include <linux/kernel.h>
 #include <linux/list.h>
-#include <linux/module.h>
-#include <linux/printk.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
-#include <linux/uaccess.h>
 
 #include "hk.h"
-#include "hk_kprobe.h"
 #include "hk_sighook.h"
+#include "hk_signal.h"
 
-/* entries one delivery may fire, the lock is dropped before they run */
-#define HK_SIGHOOK_FIRE_MAX 8
-
-struct hk_sighook_entry {
+#ifndef HK_NO_COMPAT
+struct hk_sighook_compat_node {
 	struct list_head list;
-	unsigned long start;
-	unsigned long end;
+	struct hk_signal_rule rule;
 	hk_sighook_fn fn;
 	void *priv;
 };
 
-static LIST_HEAD(g_sighook);
-static DEFINE_SPINLOCK(g_sighook_lock);
+static LIST_HEAD(g_sighook_compat);
+static DEFINE_SPINLOCK(g_sighook_compat_lock);
 
-static struct hk_kprobe g_sighook_rt;
-static bool g_sighook_armed;
+static void hk_sighook_tramp(const struct hk_signal_ctx *ctx)
+{
+	struct hk_sighook_compat_node *n = ctx->priv;
+	struct hk_sighook_context compat;
+
+	compat.signal = ctx->signal;
+	compat.pc = ctx->pc;
+	compat.regs = ctx->regs;
+	compat.priv = n->priv;
+	n->fn(&compat);
+}
 
 int hk_sighook_add(unsigned long start, unsigned long end, hk_sighook_fn fn,
 		   void *priv)
 {
-	struct hk_sighook_entry *new;
-	struct hk_sighook_entry *ent;
+	struct hk_sighook_compat_node *node;
+	struct hk_signal_rule_cfg cfg;
 	unsigned long flags;
+	int ret;
 
-	if (!fn || end <= start)
-		return -EINVAL;
-	if (!hk_ker_addr_ok(start) || !hk_ker_addr_ok(end))
+	if (!fn)
 		return -EINVAL;
 
-	new = kzalloc(sizeof(*new), GFP_KERNEL);
-	if (!new)
+	node = kzalloc(sizeof(*node), GFP_KERNEL);
+	if (!node)
 		return -ENOMEM;
 
-	spin_lock_irqsave(&g_sighook_lock, flags);
-	list_for_each_entry(ent, &g_sighook, list) {
-		if (start < ent->end && ent->start < end) {
-			unsigned long other = ent->start;
+	node->fn = fn;
+	node->priv = priv;
 
-			spin_unlock_irqrestore(&g_sighook_lock, flags);
-			kfree(new);
-			pr_warn("[lkmhook] sighook range 0x%lx conflicts with 0x%lx\n",
-				start, other);
-			return -EEXIST;
-		}
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.size = sizeof(cfg);
+	cfg.start = start;
+	cfg.end = end;
+	cfg.fn = hk_sighook_tramp;
+	cfg.priv = node;
+	ret = hk_signal_add(&node->rule, &cfg);
+	if (ret) {
+		kfree(node);
+		return ret;
 	}
-	new->start = start;
-	new->end = end;
-	new->fn = fn;
-	new->priv = priv;
-	list_add(&new->list, &g_sighook);
-	spin_unlock_irqrestore(&g_sighook_lock, flags);
+
+	spin_lock_irqsave(&g_sighook_compat_lock, flags);
+	list_add(&node->list, &g_sighook_compat);
+	spin_unlock_irqrestore(&g_sighook_compat_lock, flags);
 	return 0;
 }
 
 void hk_sighook_del(hk_sighook_fn fn)
 {
-	struct hk_sighook_entry *ent;
-	struct hk_sighook_entry *tmp;
+	struct hk_sighook_compat_node *node;
+	struct hk_sighook_compat_node *tmp;
+	LIST_HEAD(drop);
 	unsigned long flags;
 
 	if (!fn)
 		return;
 
-	spin_lock_irqsave(&g_sighook_lock, flags);
-	list_for_each_entry_safe(ent, tmp, &g_sighook, list) {
-		if (ent->fn != fn)
+	spin_lock_irqsave(&g_sighook_compat_lock, flags);
+	list_for_each_entry_safe(node, tmp, &g_sighook_compat, list) {
+		if (node->fn != fn)
 			continue;
-		list_del(&ent->list);
-		spin_unlock_irqrestore(&g_sighook_lock, flags);
-		kfree(ent);
-		return;
+		list_move(&node->list, &drop);
 	}
-	spin_unlock_irqrestore(&g_sighook_lock, flags);
+	spin_unlock_irqrestore(&g_sighook_compat_lock, flags);
+
+	list_for_each_entry_safe(node, tmp, &drop, list) {
+		(void)hk_signal_remove(&node->rule);
+		list_del(&node->list);
+		kfree(node);
+	}
 }
 
-struct hk_sighook_target {
-	hk_sighook_fn fn;
-	void *priv;
-};
-
-/*
- * the interrupted register file of the delivery, which is argument four of
- * setup_rt_frame. the kernel builds the signal frame around this same pointer
- * and enters the handler with it, so editing it here is editing the handler
- * entry state, and that is the only way to change what the handler sees
- */
-static int hk_sighook_pre(struct kprobe *p, struct pt_regs *regs)
-{
-	struct hk_sighook_target fire[HK_SIGHOOK_FIRE_MAX];
-	struct hk_sighook_entry *ent;
-	struct pt_regs *user;
-	unsigned long flags;
-	unsigned long pc;
-	unsigned int count = 0;
-	unsigned int i;
-	int signal;
-
-	(void)p;
-	user = (struct pt_regs *)hk_regs_arg(regs, 3);
-	if (!user || !hk_ker_addr_ok((unsigned long)user))
-		return 0;
-	pc = hk_regs_ip(user);
-	signal = (int)hk_regs_arg(regs, 0);
-
-	/*
-	 * the entries are collected under the lock and the consumers run after
-	 * it is dropped: a consumer may take its own lock and has to be able to
-	 * unregister itself, and the interval table is a short list
-	 */
-	spin_lock_irqsave(&g_sighook_lock, flags);
-	list_for_each_entry(ent, &g_sighook, list) {
-		if (pc < ent->start || pc >= ent->end)
-			continue;
-		if (count >= HK_SIGHOOK_FIRE_MAX) {
-			pr_warn_once("[lkmhook] sighook over %d hits in one delivery\n",
-				     HK_SIGHOOK_FIRE_MAX);
-			break;
-		}
-		fire[count].fn = ent->fn;
-		fire[count].priv = ent->priv;
-		count++;
-	}
-	spin_unlock_irqrestore(&g_sighook_lock, flags);
-
-	for (i = 0; i < count; i++) {
-		struct hk_sighook_context ctx;
-
-		ctx.signal = signal;
-		ctx.pc = pc;
-		ctx.regs = user;
-		ctx.priv = fire[i].priv;
-		fire[i].fn(&ctx);
-	}
-	return 0;
-}
-
-/*
- * the dispatch target is read at install time instead of being chosen by a
- * version test: the first instruction of a function built for this series is a
- * landing pad or a paciasp prologue. an entry that is neither means the symbol
- * resolved to something else, and that is worth a line before the probe is
- * armed on it
- */
 int hk_sighook_probe(char *out, size_t len)
 {
-	unsigned long addr;
-	u32 insn[2];
+	struct hk_signal_info info;
+	int ret;
 
 	if (!out || !len)
 		return -EINVAL;
 	out[0] = 0;
-	addr = hk_resolve("setup_rt_frame");
-	if (!addr || !hk_ker_addr_ok(addr))
+
+	memset(&info, 0, sizeof(info));
+	info.size = sizeof(info);
+	ret = hk_signal_inspect("setup_rt_frame", 0, &info);
+	if (ret)
+		return ret;
+	if (!info.resolved)
 		return -ENOENT;
-	if (copy_from_kernel_nofault(insn, (const void *)addr, sizeof(insn))) {
+	if (!info.readable) {
 		scnprintf(out, len, "setup_rt_frame unreadable");
 		return 0;
 	}
-	scnprintf(out, len, "setup_rt_frame 0x%lx entry %08x %08x", addr,
-		  insn[0], insn[1]);
+	scnprintf(out, len, "setup_rt_frame 0x%lx entry %08x %08x",
+		  info.addr, info.insns[0], info.insns[1]);
 	return 0;
 }
 
 int hk_sighook_install(void)
 {
-	char report[96];
-	int ret;
+	return hk_signal_install(NULL);
+}
+#endif
 
-	if (g_sighook_armed)
-		return 0;
-	if (hk_sighook_probe(report, sizeof(report)))
-		scnprintf(report, sizeof(report), "setup_rt_frame unresolved");
-	pr_info("[lkmhook] sighook %s\n", report);
-
-	ret = hk_kprobe_install(&g_sighook_rt, "setup_rt_frame",
-				hk_sighook_pre);
-	if (ret) {
-		pr_warn("[lkmhook] sighook probe refused %d\n", ret);
-		return ret;
-	}
-	g_sighook_armed = true;
-	return 0;
+unsigned int hk_sighook_pending(void)
+{
+	return hk_signal_pending();
 }
 
 void hk_sighook_exit(void)
 {
-	struct hk_sighook_entry *ent;
-	struct hk_sighook_entry *tmp;
+#ifndef HK_NO_COMPAT
+	struct hk_sighook_compat_node *node;
+	struct hk_sighook_compat_node *tmp;
+	LIST_HEAD(drop);
 	unsigned long flags;
 
-	if (g_sighook_armed) {
-		hk_kprobe_remove(&g_sighook_rt);
-		g_sighook_armed = false;
+	hk_signal_exit();
+	spin_lock_irqsave(&g_sighook_compat_lock, flags);
+	list_splice_init(&g_sighook_compat, &drop);
+	spin_unlock_irqrestore(&g_sighook_compat_lock, flags);
+
+	list_for_each_entry_safe(node, tmp, &drop, list) {
+		list_del(&node->list);
+		kfree(node);
 	}
-	spin_lock_irqsave(&g_sighook_lock, flags);
-	list_for_each_entry_safe(ent, tmp, &g_sighook, list) {
-		list_del(&ent->list);
-		kfree(ent);
-	}
-	spin_unlock_irqrestore(&g_sighook_lock, flags);
+#else
+	hk_signal_exit();
+#endif
 }

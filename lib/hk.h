@@ -8,21 +8,48 @@
 
 #include <linux/types.h>
 
-struct hk_cfg {
+enum hk_log_level {
+	HK_LOG_ERR = 0,
+	HK_LOG_WARN,
+	HK_LOG_INFO,
+};
+
+struct hk_env {
+	u32 size;
+	u32 flags;
 	unsigned long (*resolve)(const char *name);
 	unsigned long (*resolve_next)(unsigned long addr);
-	/*
-	 * how the library writes text when a caller does not name a path itself,
-	 * one of the hk_write_* primitives of hk_patch.h. NULL takes the kernel's
-	 * own primitive, which assumes nothing about the headers this module was
-	 * built with. the value is read once, in hk_init
-	 */
 	int (*write)(void *dst, const void *src, size_t len);
+	void *(*alloc_exec)(size_t size, void *arg);
+	void (*free_exec)(void *mem, size_t size, void *arg);
+	void *alloc_arg;
+	void (*log)(enum hk_log_level level, const char *msg, void *arg);
+	void *log_arg;
+	bool (*addr_valid)(unsigned long addr, void *arg);
+	void *addr_arg;
 };
+
+#define HK_ENV_INIT { .size = sizeof(struct hk_env) }
 
 static inline bool hk_ker_addr_ok(unsigned long v)
 {
-	return v >= 0xffff000000000000UL;
+	return v >= 0xfff0000000000000UL;
+}
+
+bool hk_addr_valid(unsigned long v);
+int hk_struct_in(void *dst, size_t dst_sz, const void *src, u32 src_sz,
+		 u32 min_sz);
+
+static inline bool hk_insn_addr_ok(unsigned long v)
+{
+	return hk_addr_valid(v) && !(v & 3);
+}
+
+static inline bool hk_slot_addr_ok(const void *p)
+{
+	unsigned long v = (unsigned long)p;
+
+	return hk_addr_valid(v) && !(v & (sizeof(void *) - 1));
 }
 
 /*
@@ -72,50 +99,130 @@ static inline unsigned long hk_pac_strip(unsigned long v)
  * entry without a pad lands as it came, and a run of four pads is refused */
 int hk_kprobe_adjust_pad(unsigned long addr, void *arg, unsigned long *out);
 
-int hk_init(const struct hk_cfg *cfg);
-void hk_exit(void);
+int hk_env_init(const struct hk_env *env);
+void hk_env_exit(void);
+void hk_env_wait_exit(void);
+unsigned int hk_env_pending(void);
 unsigned long hk_resolve(const char *name);
 unsigned long hk_resolve_next(unsigned long addr);
+void hk_log(enum hk_log_level level, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+void *hk_exec_alloc(size_t size);
+void hk_exec_free(void *mem, size_t size);
 
-/*
- * the consumers run their own exit, the library only counts the failures it was
- * told about and keeps the numbers for the next hk_exit. a module whose exit
- * path left kernel text pointing into module memory must not unload, so it calls
- * hk_exit_block at the end of its own exit and never returns
- */
-void hk_exit_fail(int count);
-unsigned int hk_exit_failed(void);
-void hk_exit_block(void);
+struct hk_exit_ops {
+	struct list_head list;
+	void (*exit)(void);
+	unsigned int (*pending)(void);
+};
 
-/*
- * the library refuses something and carries on, and says so here. a refused free
- * of a live hook and an emitter that disagrees with the length table both leave the
- * hook or the install in a state the caller wanted, so a caller that wants to count
- * them, log them its own way or trip an assertion of its own installs a notice
- * function. the default notice prints, which is the report a plain build has, and
- * hk_notice_set(NULL) silences it for a build that trusts itself
- */
+void hk_exit_register(struct hk_exit_ops *ops);
+
+/* __nocfi thunks bypass caller indirect cfi checks on runtime pointers */
+unsigned long hk_nocfi_call0(unsigned long fn);
+unsigned long hk_nocfi_call1(unsigned long fn, unsigned long a0);
+unsigned long hk_nocfi_call2(unsigned long fn, unsigned long a0,
+			     unsigned long a1);
+unsigned long hk_nocfi_call3(unsigned long fn, unsigned long a0,
+			     unsigned long a1, unsigned long a2);
+unsigned long hk_nocfi_call4(unsigned long fn, unsigned long a0,
+			     unsigned long a1, unsigned long a2,
+			     unsigned long a3);
+unsigned long hk_nocfi_call5(unsigned long fn, unsigned long a0,
+			     unsigned long a1, unsigned long a2,
+			     unsigned long a3, unsigned long a4);
+unsigned long hk_nocfi_call6(unsigned long fn, unsigned long a0,
+			     unsigned long a1, unsigned long a2,
+			     unsigned long a3, unsigned long a4,
+			     unsigned long a5);
+unsigned long hk_nocfi_call7(unsigned long fn, unsigned long a0,
+			     unsigned long a1, unsigned long a2,
+			     unsigned long a3, unsigned long a4,
+			     unsigned long a5, unsigned long a6);
+unsigned long hk_nocfi_call8(unsigned long fn, unsigned long a0,
+			     unsigned long a1, unsigned long a2,
+			     unsigned long a3, unsigned long a4,
+			     unsigned long a5, unsigned long a6,
+			     unsigned long a7);
+
+#define HK_CALL_ARG_N(_0, _1, _2, _3, _4, _5, _6, _7, _8, n, ...) n
+#define HK_CALL_NARGS(...) \
+	HK_CALL_ARG_N(0, ##__VA_ARGS__, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+#define HK_CALL_CAT2(a, b) a##b
+#define HK_CALL_CAT(a, b) HK_CALL_CAT2(a, b)
+
+#define HK_CALL_NOCFI_0(fn) \
+	hk_nocfi_call0((unsigned long)(fn))
+#define HK_CALL_NOCFI_1(fn, a0) \
+	hk_nocfi_call1((unsigned long)(fn), (unsigned long)(a0))
+#define HK_CALL_NOCFI_2(fn, a0, a1) \
+	hk_nocfi_call2((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1))
+#define HK_CALL_NOCFI_3(fn, a0, a1, a2) \
+	hk_nocfi_call3((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1), (unsigned long)(a2))
+#define HK_CALL_NOCFI_4(fn, a0, a1, a2, a3) \
+	hk_nocfi_call4((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1), (unsigned long)(a2), \
+		       (unsigned long)(a3))
+#define HK_CALL_NOCFI_5(fn, a0, a1, a2, a3, a4) \
+	hk_nocfi_call5((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1), (unsigned long)(a2), \
+		       (unsigned long)(a3), (unsigned long)(a4))
+#define HK_CALL_NOCFI_6(fn, a0, a1, a2, a3, a4, a5) \
+	hk_nocfi_call6((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1), (unsigned long)(a2), \
+		       (unsigned long)(a3), (unsigned long)(a4), \
+		       (unsigned long)(a5))
+#define HK_CALL_NOCFI_7(fn, a0, a1, a2, a3, a4, a5, a6) \
+	hk_nocfi_call7((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1), (unsigned long)(a2), \
+		       (unsigned long)(a3), (unsigned long)(a4), \
+		       (unsigned long)(a5), (unsigned long)(a6))
+#define HK_CALL_NOCFI_8(fn, a0, a1, a2, a3, a4, a5, a6, a7) \
+	hk_nocfi_call8((unsigned long)(fn), (unsigned long)(a0), \
+		       (unsigned long)(a1), (unsigned long)(a2), \
+		       (unsigned long)(a3), (unsigned long)(a4), \
+		       (unsigned long)(a5), (unsigned long)(a6), \
+		       (unsigned long)(a7))
+
+#define HK_CALL(fn, ...) \
+	HK_CALL_CAT(HK_CALL_NOCFI_, HK_CALL_NARGS(__VA_ARGS__))( \
+		fn, ##__VA_ARGS__)
+#define HK_CALL_AS(type, fn, ...) \
+	((type)HK_CALL(fn, ##__VA_ARGS__))
+#define HK_CALL_VOID(fn, ...) \
+	((void)HK_CALL(fn, ##__VA_ARGS__))
+#define HK_CALL_NOCFI(fn, ...)		HK_CALL(fn, ##__VA_ARGS__)
+#define HK_CALL_NOCFI_RET(type, fn, ...) HK_CALL_AS(type, fn, ##__VA_ARGS__)
+#define HK_CALL_NOCFI_VOID(fn, ...)	HK_CALL_VOID(fn, ##__VA_ARGS__)
+
 enum hk_notice {
-	HK_NOTICE_FREE_BEFORE_DISABLE = 0,	/* a free on a hook that is still live */
-	HK_NOTICE_RELO_TABLE,			/* an emitter and the length table disagree */
+	HK_NOTICE_FREE_BEFORE_DISABLE = 0,
+	HK_NOTICE_RELO_TABLE,
 };
 
 typedef void (*hk_notify_fn)(enum hk_notice what, const char *detail);
 
-/* called where the refusal happens: process context, and it must not sleep */
+/* called synchronously in process context without sleeping when refused */
 void hk_notice_set(hk_notify_fn fn);
 void hk_notice(enum hk_notice what, const char *detail);
-
-/*
- * one tasks rcu grace period: what has to pass between the moment code of this
- * module is taken out of a path another core could be running and the moment it is
- * freed. it is the flavour the kernel uses for its own text pokes, the symbol is
- * resolved here, and a kernel without it says so once instead of waiting for
- * nothing. the call inside is indirect and cfi is off for it, a direct call from a
- * consumer needs nothing
- */
 void hk_wait_tasks_rcu(void);
 
+#ifndef HK_NO_COMPAT
+struct hk_cfg {
+	unsigned long (*resolve)(const char *name);
+	unsigned long (*resolve_next)(unsigned long addr);
+	int (*write)(void *dst, const void *src, size_t len);
+};
+
+int hk_init(const struct hk_cfg *cfg);
+void hk_exit(void);
+void hk_exit_block(void);
+#endif
+
+#ifndef HK_NO_XREF
 #include "hk_xref.h"
+#endif
 
 #endif

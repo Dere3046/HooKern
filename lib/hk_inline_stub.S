@@ -7,7 +7,7 @@
 	.align	2
 	.global	hk_inline_decide_stub
 	.type	hk_inline_decide_stub, %function
-/* frame 96: x0-x7 0 x8 64 lr 72 sp 80 ctx 88 */
+/* frame 96 x0 to x7 at 0 x8 64 lr 72 sp 80 ctx 88 */
 hk_inline_decide_stub:
 	.inst	0xd503245f		/* bti c */
 	sub	sp, sp, #96

@@ -106,64 +106,46 @@ struct hk_redir {
 	unsigned long repl;		/* what a redirected call runs instead */
 	bool live;			/* set while the redirect is in place */
 	bool pending;			/* armed and not taken back, counted by hk_redir_pending */
+#ifndef HK_NO_KRETPROBE
 	struct hk_kretprobe retprobe;	/* the completion signal, pinned hooks only */
+#endif
 	struct xarray tasks;		/* the per task marker, task guard only */
 	union {
+#ifndef HK_NO_INLINE
 		struct hk_inline text;
+#endif
+#ifndef HK_NO_KPROBE
 		struct hk_kprobe kprobe;
+#endif
+#ifdef HK_NO_INLINE
+#ifdef HK_NO_KPROBE
+		int empty;
+#endif
+#endif
 	} u;
 	hk_probe_adjust_fn adjust;		/* kprobe route landing rule read before install */
 	void *adjust_arg;			/* passed to adjust */
 	enum hk_inline_ret_mode ret_mode;	/* text route continuation read before install */
 };
 
-/*
- * both sides by name, resolved here: the cfi suffix of a replacement is not
- * something a caller can spell, and a name is what the text route judges an entry by
- */
+#ifndef HK_NO_COMPAT
 int hk_redir_install(struct hk_redir *r, const char *sym, const char *repl_sym,
 		     enum hk_redir_how how);
-/*
- * both sides by address, nothing resolved. only the kprobe route takes this: the
- * text route patches an entry it has to judge and relocate by name
- */
 int hk_redir_install_at(struct hk_redir *r, unsigned long addr,
 			unsigned long repl, enum hk_redir_how how);
-/*
- * take it back. the text route disables the entry, waits one tasks rcu grace
- * period and frees its trampoline, and a hook whose entry could not be restored
- * stays live and counted by hk_inline_pending. the kprobe route unregisters the
- * probe, lets the calls that are still inside a replacement come back, then drops
- * the marker and the completion signal of a pinned hook. anything that could not
- * be taken back stays armed, is counted by hk_redir_pending and hk_kprobe_pending,
- * and is refused by the exit path, so a second call is allowed and retries what is
- * left. the waits are short and bounded: a replacement that never returns is
- * reported, not waited for
- */
 int hk_redir_remove(struct hk_redir *r);
+#endif
 
-/*
- * what a consumer compiles in is its own build decision. setting the flag leaves
- * this module out of the link, and the calls the core makes into it become
- * nothing, while the entry points of the module itself stay declared: calling one
- * of those without its object is a link error, never a silent no op
- */
 #ifdef HK_NO_REDIR
 static inline unsigned int hk_redir_pending(void) { return 0; }
 static inline unsigned int hk_redir_inflight(void) { return 0; }
 #else
-/* redirects the exit path refuses to unload over: what could not be taken back */
 unsigned int hk_redir_pending(void);
-/* calls inside a replacement right now, pinned hooks only */
 unsigned int hk_redir_inflight(void);
 #endif
 
-/*
- * the task marker of the kprobe route. the handler this library installs calls the
- * enter half, a replacement calls the leave half. false from enter means the call
- * is a nested one and runs the original, which is what a handler returns 0 for.
- * the caller marker keeps no state, so both halves do nothing for it
- */
+#ifndef HK_NO_COMPAT
 bool hk_redir_guard_enter(struct hk_redir *r);
 void hk_redir_leave(struct hk_redir *r);
+#endif
 #endif

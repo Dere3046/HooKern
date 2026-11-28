@@ -30,31 +30,19 @@ typedef void (*hk_sighook_fn)(const struct hk_sighook_context *ctx);
  * consumer that has to block queues work instead. the registration alone arms
  * nothing, hk_sighook_install registers the probes
  */
+#ifndef HK_NO_COMPAT
 int hk_sighook_add(unsigned long start, unsigned long end, hk_sighook_fn fn,
 		   void *priv);
 void hk_sighook_del(hk_sighook_fn fn);
-
-/*
- * the target of the dispatch is setup_rt_frame, and its entry is judged at
- * runtime instead of through a compile time version test: the probe reads the
- * first two instructions of the resolved symbol and answers whether the
- * argument convention is the four argument one this library reads. 0 when the
- * report was filled, -ENOENT when the symbol does not resolve
- */
 int hk_sighook_probe(char *out, size_t len);
-
-/* register the probes, 0 when the dispatch is armed */
 int hk_sighook_install(void);
-/*
- * what a consumer compiles in is its own build decision. setting the flag leaves
- * this module out of the link, and the calls the core makes into it become
- * nothing, while the entry points of the module itself stay declared: calling one
- * of those without its object is a link error, never a silent no op
- */
+#endif
+
 #ifdef HK_NO_SIGHOOK
 static inline void hk_sighook_exit(void) { }
+static inline unsigned int hk_sighook_pending(void) { return 0; }
 #else
-/* unregister the probes and drop the table, called by hk_exit */
 void hk_sighook_exit(void);
+unsigned int hk_sighook_pending(void);
 #endif
 #endif

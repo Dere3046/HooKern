@@ -5,12 +5,11 @@
 
 #include <linux/atomic.h>
 #include <linux/errno.h>
-#include <linux/fs.h>
-#include <linux/jiffies.h>
 #include <linux/kernel.h>
-#include <linux/module.h>
-#include <linux/printk.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/sched.h>
+#include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
@@ -18,274 +17,482 @@
 
 #include "hk.h"
 #include "hk_binder.h"
+#ifndef HK_NO_CFI
 #include "hk_cfi.h"
-#include "hk_inline.h"
+#endif
 
-long __nocfi hk_binder_ioctl_wrap(struct file *filp, unsigned int cmd,
-				  unsigned long arg);
-unsigned long __nocfi hk_binder_copy_wrap(void *alloc, void *buffer,
-					  unsigned long buffer_offset,
-					  const void __user *from,
-					  size_t bytes);
-void __nocfi hk_binder_transaction_wrap(void *proc, void *thread,
-					struct binder_transaction_data *tr,
-					int reply,
-					unsigned long extra_buffers_size);
+static DEFINE_MUTEX(g_binder_lock);
+static LIST_HEAD(g_binders);
+static bool g_binder_exit_reg;
 
-typedef long (*binder_ioctl_fn)(struct file *filp, unsigned int cmd,
-				unsigned long arg);
-typedef unsigned long (*binder_copy_fn)(void *alloc, void *buffer,
-					unsigned long buffer_offset,
-					const void __user *from, size_t bytes);
-typedef void (*binder_transaction_fn)(void *proc, void *thread,
-				      struct binder_transaction_data *tr,
-				      int reply,
-				      unsigned long extra_buffers_size);
-
-struct hk_binder_state {
-	const struct hk_binder_callbacks *cb;
-	struct hk_inline ioctl;
-	struct hk_inline copy;
-	struct hk_inline transaction;
-	binder_ioctl_fn orig_ioctl;
-	binder_copy_fn orig_copy;
-	binder_transaction_fn orig_transaction;
-	atomic_t active;
-	wait_queue_head_t idle_wq;
-	bool draining;
-	bool inited;
+static struct hk_exit_ops g_binder_exit_ops = {
+	.exit = hk_binder_exit,
+	.pending = hk_binder_pending,
 };
 
-static struct hk_binder_state g_binder;
-
-static void hk_binder_enter(void)
+static void hk_binder_ensure_exit(void)
 {
-	atomic_inc(&g_binder.active);
+	if (g_binder_exit_reg)
+		return;
+	g_binder_exit_reg = true;
+	hk_exit_register(&g_binder_exit_ops);
 }
 
-static void hk_binder_leave(void)
+static void hk_binder_uapi_layout(struct hk_binder_layout *out)
 {
-	if (atomic_dec_and_test(&g_binder.active))
-		wake_up_all(&g_binder.idle_wq);
+	memset(out, 0, sizeof(*out));
+	out->size = sizeof(*out);
+	out->struct_size = sizeof(struct binder_transaction_data);
+	out->code_off = offsetof(struct binder_transaction_data, code);
+	out->flags_off = offsetof(struct binder_transaction_data, flags);
+	out->data_size_off = offsetof(struct binder_transaction_data, data_size);
+	out->offsets_size_off =
+		offsetof(struct binder_transaction_data, offsets_size);
+	out->target_handle_off =
+		offsetof(struct binder_transaction_data, target.handle);
+	out->sender_pid_off =
+		offsetof(struct binder_transaction_data, sender_pid);
+	out->sender_euid_off =
+		offsetof(struct binder_transaction_data, sender_euid);
+	out->buffer_ptr_off =
+		offsetof(struct binder_transaction_data, data.ptr.buffer);
 }
 
-static void hk_binder_wait_idle(void)
+static void hk_binder_enter(struct hk_binder *b)
 {
-	while (atomic_read(&g_binder.active) > 0)
-		wait_event_timeout(g_binder.idle_wq,
-				   atomic_read(&g_binder.active) == 0,
+	atomic_inc(&b->active);
+}
+
+static void hk_binder_leave(struct hk_binder *b)
+{
+	if (atomic_dec_and_test(&b->active))
+		wake_up_all(&b->idle_wq);
+}
+
+static void hk_binder_wait_idle(struct hk_binder *b)
+{
+	while (atomic_read(&b->active) > 0)
+		wait_event_timeout(b->idle_wq, atomic_read(&b->active) == 0,
 				   msecs_to_jiffies(1000));
 }
 
-typedef void (*hk_synchronize_rcu_tasks_fn)(void);
-
-static __nocfi void hk_binder_synchronize_rcu_tasks(void)
+static int hk_binder_read_field(const void *base, u32 struct_sz, u32 off,
+				void *dst, size_t len)
 {
-	hk_synchronize_rcu_tasks_fn fn;
-
-	fn = (hk_synchronize_rcu_tasks_fn)hk_resolve("synchronize_rcu_tasks");
-	if (fn && hk_ker_addr_ok((unsigned long)fn))
-		fn();
+	if (struct_sz && off + len > struct_sz)
+		return -EFAULT;
+	return copy_from_kernel_nofault(dst, (const char *)base + off, len);
 }
 
-struct hk_cfi_search {
-	const char *name;
-	size_t len;
-	unsigned long addr;
-};
-
-long __nocfi hk_binder_ioctl_wrap(struct file *filp, unsigned int cmd,
-				  unsigned long arg)
+static __nocfi void hk_binder_dispatch_ioctl(struct hk_binder *b, void *filp,
+					     unsigned int cmd,
+					     unsigned long arg)
 {
-	long ret;
-
-	hk_binder_enter();
-
-	if (!READ_ONCE(g_binder.draining) && g_binder.cb &&
-	    g_binder.cb->ioctl)
-		g_binder.cb->ioctl(g_binder.cb->priv, filp, cmd, arg);
-
-	if (g_binder.orig_ioctl)
-		ret = g_binder.orig_ioctl(filp, cmd, arg);
-	else
-		ret = -ENOSYS;
-
-	hk_binder_leave();
-	return ret;
+	hk_binder_enter(b);
+	if (!READ_ONCE(b->draining) && b->cb.ioctl)
+		b->cb.ioctl(b->cb.priv, filp, cmd, arg);
+	hk_binder_leave(b);
 }
 
-unsigned long __nocfi hk_binder_copy_wrap(void *alloc, void *buffer,
-					  unsigned long buffer_offset,
-					  const void __user *from,
-					  size_t bytes)
+static __nocfi void hk_binder_dispatch_copy(struct hk_binder *b, void *alloc,
+					    void *buffer,
+					    unsigned long buffer_offset,
+					    const void __user *from,
+					    size_t bytes)
 {
-	unsigned long ret;
-
-	hk_binder_enter();
-
-	if (!READ_ONCE(g_binder.draining) && g_binder.cb &&
-	    g_binder.cb->copy_from_user)
-		g_binder.cb->copy_from_user(g_binder.cb->priv, alloc, buffer,
-					    buffer_offset, from, bytes);
-
-	if (g_binder.orig_copy)
-		ret = g_binder.orig_copy(alloc, buffer, buffer_offset, from,
-					 bytes);
-	else
-		ret = bytes;
-
-	hk_binder_leave();
-	return ret;
+	hk_binder_enter(b);
+	if (!READ_ONCE(b->draining) && b->cb.copy_from_user)
+		b->cb.copy_from_user(b->cb.priv, alloc, buffer,
+				     buffer_offset, from, bytes);
+	hk_binder_leave(b);
 }
 
-void __nocfi hk_binder_transaction_wrap(void *proc, void *thread,
-					struct binder_transaction_data *tr,
-					int reply,
-					unsigned long extra_buffers_size)
+static __nocfi void hk_binder_dispatch_tx(struct hk_binder *b, const void *tr)
 {
-	struct hk_binder_transaction_event ev = { 0 };
+	struct hk_binder_transaction_event ev;
+	u64 buf_ptr = 0;
+	u32 code = 0;
+	u32 fl = 0;
+	u64 dsz = 0;
+	u64 osz = 0;
+	u32 th = 0;
+	u32 pid = 0;
+	u32 euid = 0;
 	size_t len = 0;
-	bool trace;
 
-	hk_binder_enter();
+	hk_binder_enter(b);
+	if (READ_ONCE(b->draining) || !b->cb.transaction)
+		goto out;
 
-	trace = !READ_ONCE(g_binder.draining) && g_binder.cb &&
-		g_binder.cb->transaction;
+	memset(&ev, 0, sizeof(ev));
+	if (tr && hk_addr_valid((unsigned long)tr)) {
+		u32 ssz = b->layout.struct_size;
 
-	if (trace) {
-		if (tr) {
-			ev.code = tr->code;
-			ev.flags = tr->flags;
-			ev.data_size = tr->data_size;
-			ev.offsets_size = tr->offsets_size;
-			ev.target_handle = tr->target.handle;
-			ev.sender_pid = tr->sender_pid;
-			ev.sender_euid = tr->sender_euid;
-
-			if (tr->data_size && tr->data.ptr.buffer) {
-				len = min_t(size_t, tr->data_size,
-					    HK_BINDER_MAX_PAYLOAD);
-				if (in_atomic() || irqs_disabled()) {
-					if (copy_from_kernel_nofault(ev.payload,
-								     (const void *)(uintptr_t)tr->data.ptr.buffer,
-								     len)) {
-						memset(ev.payload, 0,
-						       sizeof(ev.payload));
-						len = 0;
-						ev.payload_truncated = true;
-					} else {
-						ev.payload_truncated =
-							tr->data_size >
-							HK_BINDER_MAX_PAYLOAD;
-					}
-				} else if (copy_from_user(ev.payload,
-						   (const void __user *)(uintptr_t)tr->data.ptr.buffer,
-						   len)) {
+		if (!hk_binder_read_field(tr, ssz, b->layout.code_off, &code,
+					  sizeof(code)))
+			ev.code = code;
+		if (!hk_binder_read_field(tr, ssz, b->layout.flags_off, &fl,
+					  sizeof(fl)))
+			ev.flags = fl;
+		if (!hk_binder_read_field(tr, ssz, b->layout.data_size_off,
+					  &dsz, sizeof(dsz)))
+			ev.data_size = dsz;
+		if (!hk_binder_read_field(tr, ssz, b->layout.offsets_size_off,
+					  &osz, sizeof(osz)))
+			ev.offsets_size = osz;
+		if (!hk_binder_read_field(tr, ssz, b->layout.target_handle_off,
+					  &th, sizeof(th)))
+			ev.target_handle = th;
+		if (!hk_binder_read_field(tr, ssz, b->layout.sender_pid_off,
+					  &pid, sizeof(pid)))
+			ev.sender_pid = pid;
+		if (!hk_binder_read_field(tr, ssz, b->layout.sender_euid_off,
+					  &euid, sizeof(euid)))
+			ev.sender_euid = euid;
+		if (!hk_binder_read_field(tr, ssz, b->layout.buffer_ptr_off,
+					  &buf_ptr, sizeof(buf_ptr)) &&
+		    ev.data_size && buf_ptr) {
+			len = min_t(size_t, ev.data_size, HK_BINDER_MAX_PAYLOAD);
+			if (in_atomic() || irqs_disabled()) {
+				if (copy_from_kernel_nofault(ev.payload,
+							     (const void *)(uintptr_t)buf_ptr,
+							     len)) {
 					memset(ev.payload, 0,
 					       sizeof(ev.payload));
 					len = 0;
 					ev.payload_truncated = true;
 				} else {
 					ev.payload_truncated =
-						tr->data_size >
+						ev.data_size >
 						HK_BINDER_MAX_PAYLOAD;
 				}
+			} else if (copy_from_user(ev.payload,
+						  (const void __user *)(uintptr_t)buf_ptr,
+						  len)) {
+				memset(ev.payload, 0, sizeof(ev.payload));
+				len = 0;
+				ev.payload_truncated = true;
+			} else {
+				ev.payload_truncated =
+					ev.data_size > HK_BINDER_MAX_PAYLOAD;
 			}
 		}
-		ev.payload_len = len;
-		g_binder.cb->transaction(g_binder.cb->priv, &ev);
 	}
-
-	if (g_binder.orig_transaction)
-		g_binder.orig_transaction(proc, thread, tr, reply,
-					  extra_buffers_size);
-
-	hk_binder_leave();
+	ev.payload_len = len;
+	b->cb.transaction(b->cb.priv, &ev);
+out:
+	hk_binder_leave(b);
 }
 
-static int hk_binder_install(struct hk_inline *h, const char *sym,
-			     const char *wrap, unsigned long *orig)
+static int hk_binder_ioctl_decide(struct hk_inline_regs *regs, void *arg)
 {
-	unsigned long addr;
-	int ret;
-
-	addr = hk_resolve(sym);
-	if (!addr)
-		return -ENOENT;
-
-	ret = hk_inline_hook(h, sym, wrap);
-	if (ret)
-		return ret;
-
-	*orig = h->orig;
+	hk_binder_dispatch_ioctl(arg, (void *)regs->x[0],
+				 (unsigned int)regs->x[1], regs->x[2]);
 	return 0;
 }
 
-int hk_binder_init(const struct hk_binder_callbacks *cb)
+static int hk_binder_copy_decide(struct hk_inline_regs *regs, void *arg)
 {
+	hk_binder_dispatch_copy(arg, (void *)regs->x[0], (void *)regs->x[1],
+				regs->x[2], (const void __user *)regs->x[3],
+				(size_t)regs->x[4]);
+	return 0;
+}
+
+static int hk_binder_tx_decide(struct hk_inline_regs *regs, void *arg)
+{
+	hk_binder_dispatch_tx(arg, (const void *)regs->x[2]);
+	return 0;
+}
+
+static int hk_binder_ioctl_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct hk_hook *h = container_of(p, struct hk_hook, u.kp.kp.kp);
+	struct hk_binder *b = container_of(h, struct hk_binder, ioctl_hook);
+
+	hk_binder_dispatch_ioctl(b, (void *)hk_regs_arg(regs, 0),
+				 (unsigned int)hk_regs_arg(regs, 1),
+				 hk_regs_arg(regs, 2));
+	return 0;
+}
+
+static int hk_binder_copy_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct hk_hook *h = container_of(p, struct hk_hook, u.kp.kp.kp);
+	struct hk_binder *b = container_of(h, struct hk_binder, copy_hook);
+
+	hk_binder_dispatch_copy(b, (void *)hk_regs_arg(regs, 0),
+				(void *)hk_regs_arg(regs, 1),
+				hk_regs_arg(regs, 2),
+				(const void __user *)hk_regs_arg(regs, 3),
+				(size_t)hk_regs_arg(regs, 4));
+	return 0;
+}
+
+static int hk_binder_tx_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct hk_hook *h = container_of(p, struct hk_hook, u.kp.kp.kp);
+	struct hk_binder *b = container_of(h, struct hk_binder, tx_hook);
+
+	hk_binder_dispatch_tx(b, (const void *)hk_regs_arg(regs, 2));
+	return 0;
+}
+
+static int hk_binder_install_one(struct hk_binder *b, struct hk_hook *h,
+				 const char *sym, unsigned long addr,
+				 int (*decide)(struct hk_inline_regs *regs,
+					       void *arg),
+				 kprobe_pre_handler_t pre,
+				 const struct hk_binder_cfg *in)
+{
+	struct hk_hook_cfg cfg;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.size = sizeof(cfg);
+	cfg.name = sym;
+	cfg.addr = addr;
+	cfg.arg = b;
+	cfg.adjust = hk_kprobe_adjust_pad;
+	cfg.mode = in->mode ? in->mode : HK_HOOK_INLINE;
+	if (cfg.mode == HK_HOOK_INLINE) {
+		cfg.decide = decide;
+	} else if (cfg.mode == HK_HOOK_KPROBE) {
+		cfg.pre = pre;
+	} else {
+		cfg.decide = decide;
+		cfg.pre = pre;
+	}
+	if (in->flags & HK_BINDER_F_ALLOW_PAC)
+		cfg.flags |= HK_HOOK_F_ALLOW_PAC;
+	cfg.write = in->write;
+	return hk_hook_install(h, &cfg);
+}
+
+int hk_binder_install(struct hk_binder *b, const struct hk_binder_cfg *cfg)
+{
+	struct hk_binder_cfg in;
+	struct hk_binder_layout lay;
+	const char *ioctl_sym;
+	const char *copy_sym;
+	const char *tx_sym;
 	int ret;
 
-	if (!cb)
+	if (!b || !cfg)
+		return -EINVAL;
+	if (b->inited)
+		return -EALREADY;
+
+	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
+	if (ret)
+		return ret;
+	if (!in.cb)
 		return -EINVAL;
 
-	memset(&g_binder, 0, sizeof(g_binder));
-	g_binder.cb = cb;
-	atomic_set(&g_binder.active, 0);
-	init_waitqueue_head(&g_binder.idle_wq);
-	hk_cfi_bypass();
+	if (in.layout) {
+		ret = hk_struct_in(&lay, sizeof(lay), in.layout,
+				   in.layout->size, sizeof(u32));
+		if (ret)
+			return ret;
+		if (lay.use_uapi_default)
+			hk_binder_uapi_layout(&lay);
+	} else {
+		hk_binder_uapi_layout(&lay);
+	}
 
-	ret = hk_binder_install(&g_binder.ioctl, "binder_ioctl",
-				"hk_binder_ioctl_wrap",
-				(unsigned long *)&g_binder.orig_ioctl);
+	memset(b, 0, sizeof(*b));
+	b->cb = *in.cb;
+	b->layout = lay;
+	b->flags = in.flags;
+	atomic_set(&b->active, 0);
+	init_waitqueue_head(&b->idle_wq);
+
+	if (in.flags & HK_BINDER_F_CFI_BYPASS) {
+#ifndef HK_NO_CFI
+		struct hk_cfi_cfg ccfg = HK_CFI_CFG_INIT;
+
+		ccfg.write = in.write;
+		ret = hk_cfi_patch(&ccfg);
+		if (ret)
+			return ret;
+		b->cfi_patched = true;
+#else
+		return -EOPNOTSUPP;
+#endif
+	}
+
+	ioctl_sym = in.ioctl_sym ? in.ioctl_sym : "binder_ioctl";
+	copy_sym = in.copy_sym ? in.copy_sym :
+				 "binder_alloc_copy_user_to_buffer";
+	tx_sym = in.tx_sym ? in.tx_sym : "binder_transaction";
+
+	ret = hk_binder_install_one(b, &b->ioctl_hook,
+				    in.ioctl_addr ? NULL : ioctl_sym,
+				    in.ioctl_addr, hk_binder_ioctl_decide,
+				    hk_binder_ioctl_pre, &in);
 	if (ret)
-		goto err;
+		goto err_cfi;
 
-	ret = hk_binder_install(&g_binder.copy,
-				"binder_alloc_copy_user_to_buffer",
-				"hk_binder_copy_wrap",
-				(unsigned long *)&g_binder.orig_copy);
+	ret = hk_binder_install_one(b, &b->copy_hook,
+				    in.copy_addr ? NULL : copy_sym,
+				    in.copy_addr, hk_binder_copy_decide,
+				    hk_binder_copy_pre, &in);
 	if (ret)
 		goto err_ioctl;
 
-	ret = hk_binder_install(&g_binder.transaction, "binder_transaction",
-				"hk_binder_transaction_wrap",
-				(unsigned long *)&g_binder.orig_transaction);
-	if (ret == -ENOENT) {
+	ret = hk_binder_install_one(b, &b->tx_hook,
+				    in.tx_addr ? NULL : tx_sym,
+				    in.tx_addr, hk_binder_tx_decide,
+				    hk_binder_tx_pre, &in);
+	if (!ret) {
+		b->has_tx = true;
+	} else if ((in.flags & HK_BINDER_F_OPTIONAL_TX) &&
+		   (ret == -ENOENT || ret == -ENODATA)) {
 		ret = 0;
-	} else if (ret) {
+	} else {
 		goto err_copy;
 	}
 
-	g_binder.inited = true;
-	pr_info("[lkmhook] binder trace init\n");
+	hk_binder_ensure_exit();
+	b->inited = true;
+	mutex_lock(&g_binder_lock);
+	list_add_tail(&b->list, &g_binders);
+	b->tracked = true;
+	mutex_unlock(&g_binder_lock);
+
+	hk_log(HK_LOG_INFO, "binder trace installed\n");
 	return 0;
 
 err_copy:
-	hk_inline_unhook(&g_binder.copy);
+	(void)hk_hook_remove(&b->copy_hook);
 err_ioctl:
-	hk_inline_unhook(&g_binder.ioctl);
-err:
-	memset(&g_binder, 0, sizeof(g_binder));
-	pr_warn("[lkmhook] binder trace init failed %d\n", ret);
+	(void)hk_hook_remove(&b->ioctl_hook);
+err_cfi:
+#ifndef HK_NO_CFI
+	if (b->cfi_patched) {
+		(void)hk_cfi_restore();
+		b->cfi_patched = false;
+	}
+#endif
+	hk_log(HK_LOG_WARN, "binder trace install failed %d\n", ret);
 	return ret;
+}
+
+static int hk_binder_remove_one(struct hk_binder *b)
+{
+	int first = 0;
+	int ret;
+
+	if (!b || !b->inited)
+		return -EINVAL;
+
+	WRITE_ONCE(b->draining, true);
+	if (b->has_tx) {
+		ret = hk_hook_disable(&b->tx_hook);
+		if (ret && !first)
+			first = ret;
+	}
+	ret = hk_hook_disable(&b->copy_hook);
+	if (ret && !first)
+		first = ret;
+	ret = hk_hook_disable(&b->ioctl_hook);
+	if (ret && !first)
+		first = ret;
+
+	hk_wait_tasks_rcu();
+	hk_binder_wait_idle(b);
+
+	if (b->has_tx) {
+		ret = hk_hook_free(&b->tx_hook);
+		if (ret && !first)
+			first = ret;
+	}
+	ret = hk_hook_free(&b->copy_hook);
+	if (ret && !first)
+		first = ret;
+	ret = hk_hook_free(&b->ioctl_hook);
+	if (ret && !first)
+		first = ret;
+
+#ifndef HK_NO_CFI
+	if (b->cfi_patched) {
+		ret = hk_cfi_restore();
+		if (ret && !first)
+			first = ret;
+		if (!ret)
+			b->cfi_patched = false;
+	}
+#endif
+
+	if (!first) {
+		mutex_lock(&g_binder_lock);
+		if (b->tracked) {
+			list_del(&b->list);
+			b->tracked = false;
+		}
+		mutex_unlock(&g_binder_lock);
+		b->inited = false;
+		b->has_tx = false;
+		hk_log(HK_LOG_INFO, "binder trace removed\n");
+	}
+	return first;
+}
+
+int hk_binder_remove(struct hk_binder *b)
+{
+	return hk_binder_remove_one(b);
+}
+
+unsigned int hk_binder_pending(void)
+{
+	struct hk_binder *b;
+	unsigned int count = 0;
+
+	mutex_lock(&g_binder_lock);
+	list_for_each_entry(b, &g_binders, list)
+		count++;
+	mutex_unlock(&g_binder_lock);
+	return count;
 }
 
 void hk_binder_exit(void)
 {
-	if (!g_binder.inited)
-		return;
+	struct hk_binder *b;
+	struct hk_binder *tmp;
+	LIST_HEAD(work);
 
-	WRITE_ONCE(g_binder.draining, true);
-	hk_inline_disable(&g_binder.transaction);
-	hk_inline_disable(&g_binder.copy);
-	hk_inline_disable(&g_binder.ioctl);
-	hk_binder_synchronize_rcu_tasks();
-	hk_binder_wait_idle();
-	hk_inline_free(&g_binder.transaction);
-	hk_inline_free(&g_binder.copy);
-	hk_inline_free(&g_binder.ioctl);
-	hk_cfi_exit();
+	mutex_lock(&g_binder_lock);
+	list_splice_init(&g_binders, &work);
+	mutex_unlock(&g_binder_lock);
 
-	memset(&g_binder, 0, sizeof(g_binder));
-	pr_info("[lkmhook] binder trace exit\n");
+	list_for_each_entry_safe(b, tmp, &work, list) {
+		list_del(&b->list);
+		b->tracked = false;
+		if (hk_binder_remove_one(b)) {
+			mutex_lock(&g_binder_lock);
+			if (!b->tracked) {
+				list_add_tail(&b->list, &g_binders);
+				b->tracked = true;
+			}
+			mutex_unlock(&g_binder_lock);
+		}
+	}
 }
+
+#ifndef HK_NO_COMPAT
+static struct hk_binder g_compat_binder;
+
+int hk_binder_init(const struct hk_binder_callbacks *cb)
+{
+	struct hk_binder_cfg cfg;
+
+	if (!cb)
+		return -EINVAL;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.size = sizeof(cfg);
+	cfg.flags = HK_BINDER_F_OPTIONAL_TX;
+	cfg.cb = cb;
+	cfg.mode = HK_HOOK_INLINE;
+	return hk_binder_install(&g_compat_binder, &cfg);
+}
+#endif

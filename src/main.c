@@ -10,7 +10,11 @@
 #include "hk.h"
 #include "hk_ksym.h"
 #include "hk_patch.h"
+#ifdef HK_NO_COMPAT
+#include "hk_slot.h"
+#else
 #include "hk_ptr.h"
+#endif
 #include "hk_kprobe.h"
 #include "hk_kretprobe.h"
 
@@ -72,9 +76,16 @@ static struct hk_kretprobe demo_krp;
 
 static int __init lkmhook_init(void)
 {
+#ifdef HK_NO_COMPAT
+	struct hk_env env = {
+		.size = sizeof(env),
+		.resolve = demo_resolve,
+	};
+#else
 	struct hk_cfg cfg = {
 		.resolve = demo_resolve,
 	};
+#endif
 	int ret;
 
 	find_kallsyms_base();
@@ -83,7 +94,11 @@ static int __init lkmhook_init(void)
 		return -ENODATA;
 	}
 
+#ifdef HK_NO_COMPAT
+	ret = hk_env_init(&env);
+#else
 	ret = hk_init(&cfg);
+#endif
 	if (ret)
 		return ret;
 
@@ -91,23 +106,40 @@ static int __init lkmhook_init(void)
 	if (ret)
 		pr_warn("[lkmhook] sym register failed %d\n", ret);
 
+#ifdef HK_NO_COMPAT
+	ret = hk_slot_hook((void **)&demo_fn, demo_replacement,
+			   (void **)&demo_orig_fn, NULL);
+#else
 	ret = hk_ptr_hook((void **)&demo_fn, demo_replacement,
 			  (void **)&demo_orig_fn);
+#endif
 	if (ret) {
 		pr_warn("[lkmhook] ptr hook failed %d\n", ret);
 		return ret;
 	}
-	pr_info("[lkmhook] ptr chain %d\n", demo_fn(21));
+	pr_info("[lkmhook] ptr chain %d\n", HK_CALL_AS(int, demo_fn, 21));
 
+#ifdef HK_NO_COMPAT
+	ret = hk_slot_hook((void **)&demo_fn, demo_replacement, NULL, NULL);
+#else
 	ret = hk_ptr_hook((void **)&demo_fn, demo_replacement, NULL);
+#endif
 	if (ret == -EEXIST)
 		pr_info("[lkmhook] ptr dup rejected\n");
 
+#ifdef HK_NO_COMPAT
+	ret = hk_slot_hook(NULL, demo_replacement, NULL, NULL);
+#else
 	ret = hk_ptr_hook(NULL, demo_replacement, NULL);
+#endif
 	if (ret == -EINVAL)
 		pr_info("[lkmhook] ptr NULL rejected\n");
 
+#ifdef HK_NO_COMPAT
+	ret = hk_patch_write_by((void *)0xdead000000000000UL, 0, NULL);
+#else
 	ret = hk_patch_write((void *)0xdead000000000000UL, 0);
+#endif
 	if (ret == -EIO)
 		pr_info("[lkmhook] patch bad addr rejected\n");
 
@@ -127,7 +159,11 @@ static void __exit lkmhook_exit(void)
 {
 	hk_kretprobe_remove(&demo_krp);
 	hk_kprobe_remove(&demo_kp);
+#ifdef HK_NO_COMPAT
+	hk_env_exit();
+#else
 	hk_exit();
+#endif
 	pr_info("[lkmhook] ptr restored by exit %d\n", demo_fn(21));
 
 	/*
@@ -135,7 +171,11 @@ static void __exit lkmhook_exit(void)
 	 * module must not unmap the trampoline it points at. the gate returns only
 	 * once everything is back
 	 */
+#ifdef HK_NO_COMPAT
+	hk_env_wait_exit();
+#else
 	hk_exit_block();
+#endif
 	pr_info("[lkmhook] unloaded\n");
 }
 

@@ -58,31 +58,35 @@ static void hk_kretprobe_label(const struct hk_kretprobe *h, char *buf, size_t l
 		snprintf(buf, len, "0x%lx", (unsigned long)h->rp.kp.addr);
 }
 
-/* register_kretprobe registers a kprobe, the kprobe gates answer for it */
 static void hk_kretprobe_fail(const char *label, int ret,
 			      const struct hk_kprobe_report *rep)
 {
-	pr_warn("[lkmhook] kretprobe %s failed %d %s\n", label, ret, rep->reason);
+	hk_log(HK_LOG_WARN, "kretprobe %s failed %d %s\n", label, ret,
+	       rep->reason);
 }
 
-/*
- * the gate is asked only after the kernel refused, so a successful install costs
- * no resolver walk, and the label is the symbol for one route and the address for
- * the other because that is all either of them has
- */
 static void hk_kretprobe_fail_route(const struct hk_kretprobe *h, int ret)
 {
 	struct hk_kprobe_report rep;
 	char label[48];
 
 	hk_kretprobe_label(h, label, sizeof(label));
+	memset(&rep, 0, sizeof(rep));
 	if (h->rp.kp.symbol_name) {
-		if (!hk_kprobe_check(h->rp.kp.symbol_name, &rep))
-			hk_kretprobe_fail(label, ret, &rep);
+		rep.addr = hk_resolve(h->rp.kp.symbol_name);
+		if (!rep.addr) {
+			rep.state = HK_KPROBE_UNRESOLVED;
+			rep.reason = "symbol not resolved";
+		} else {
+			hk_kprobe_probe_gates(rep.addr, h->rp.kp.symbol_name,
+					      NULL, &rep.state, &rep.reason);
+		}
+		hk_kretprobe_fail(label, ret, &rep);
 		return;
 	}
-	if (!hk_kprobe_check_at((unsigned long)h->rp.kp.addr, &rep))
-		hk_kretprobe_fail(label, ret, &rep);
+	rep.addr = (unsigned long)h->rp.kp.addr;
+	hk_kprobe_probe_gates(rep.addr, NULL, NULL, &rep.state, &rep.reason);
+	hk_kretprobe_fail(label, ret, &rep);
 }
 
 /* an unregistered probe on module text is a use after free, say so */
@@ -94,8 +98,8 @@ static int hk_kretprobe_drop(struct hk_kretprobe *h)
 		return 0;
 
 	hk_kretprobe_label(h, label, sizeof(label));
-	pr_warn("[lkmhook] kretprobe %s left registered, unregister unresolved\n",
-		label);
+	hk_log(HK_LOG_WARN,
+	       "kretprobe %s left registered, unregister unresolved\n", label);
 	return -ENODATA;
 }
 
@@ -117,12 +121,12 @@ static struct hk_kretprobe_node *hk_kretprobe_node_alloc(const char *label)
 
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node)
-		pr_warn("[lkmhook] kretprobe %s failed -ENOMEM, no tracking node\n",
-			label);
+		hk_log(HK_LOG_WARN,
+		       "kretprobe %s failed -ENOMEM, no tracking node\n",
+		       label);
 	return node;
 }
 
-/* register, track and report: the two installs differ in one field */
 static int hk_kretprobe_add(struct hk_kretprobe *h)
 {
 	struct hk_kretprobe_node *node;
@@ -134,8 +138,9 @@ static int hk_kretprobe_add(struct hk_kretprobe *h)
 	if (!node)
 		return -ENOMEM;
 
-	if (!h->rp.maxactive)
-		h->rp.maxactive = max_t(unsigned int, 64, num_possible_cpus() * 16);
+	if (h->rp.maxactive <= 0)
+		h->rp.maxactive = max_t(unsigned int, 64,
+					num_possible_cpus() * 16);
 
 	ret = call_register_kretprobe(&h->rp);
 	if (ret < 0) {
@@ -147,34 +152,9 @@ static int hk_kretprobe_add(struct hk_kretprobe *h)
 		h->orig = (unsigned long)h->rp.kp.addr;
 
 	hk_kretprobe_track(node, h);
-	pr_info("[lkmhook] kretprobe %s @ 0x%lx\n", label,
-		(unsigned long)h->rp.kp.addr);
+	hk_log(HK_LOG_INFO, "kretprobe %s @ 0x%lx\n", label,
+	       (unsigned long)h->rp.kp.addr);
 	return 0;
-}
-
-int hk_kretprobe_install(struct hk_kretprobe *h, const char *sym,
-			 kretprobe_handler_t handler)
-{
-	if (!h || !sym || !handler)
-		return -EINVAL;
-
-	memset(h, 0, sizeof(*h));
-	h->rp.kp.symbol_name = sym;
-	h->rp.handler = handler;
-	return hk_kretprobe_add(h);
-}
-
-int hk_kretprobe_install_at(struct hk_kretprobe *h, unsigned long addr,
-			    kretprobe_handler_t handler)
-{
-	if (!h || !addr || !handler)
-		return -EINVAL;
-
-	memset(h, 0, sizeof(*h));
-	h->rp.kp.addr = (kprobe_opcode_t *)addr;
-	h->rp.handler = handler;
-	h->orig = addr;
-	return hk_kretprobe_add(h);
 }
 
 int hk_kretprobe_install_ex(struct hk_kretprobe *h, const char *sym,
@@ -182,34 +162,53 @@ int hk_kretprobe_install_ex(struct hk_kretprobe *h, const char *sym,
 			    kretprobe_handler_t handler,
 			    size_t data_size)
 {
-	struct hk_kretprobe_node *node;
-	int ret;
+	int maxactive;
 
 	if (!h || !sym || !handler)
 		return -EINVAL;
 
-	node = hk_kretprobe_node_alloc(sym);
-	if (!node)
-		return -ENOMEM;
-
-	memset(h, 0, sizeof(*h));
+	maxactive = h->rp.maxactive;
+	memset(&h->rp, 0, sizeof(h->rp));
+	h->orig = 0;
 	h->rp.kp.symbol_name = sym;
 	h->rp.entry_handler = entry;
 	h->rp.handler = handler;
 	h->rp.data_size = data_size;
+	h->rp.maxactive = maxactive;
+	return hk_kretprobe_add(h);
+}
 
-	ret = call_register_kretprobe(&h->rp);
-	if (ret < 0) {
-		kfree(node);
-		hk_kretprobe_fail_route(h, ret);
-		return ret;
-	}
-	if (!h->orig)
-		h->orig = (unsigned long)h->rp.kp.addr;
+int hk_kretprobe_install_ex_at(struct hk_kretprobe *h, unsigned long addr,
+			       kretprobe_handler_t entry,
+			       kretprobe_handler_t handler,
+			       size_t data_size)
+{
+	int maxactive;
 
-	hk_kretprobe_track(node, h);
-	pr_info("[lkmhook] kretprobe %s\n", sym);
-	return 0;
+	if (!h || !addr || !handler || !hk_insn_addr_ok(addr))
+		return -EINVAL;
+
+	maxactive = h->rp.maxactive;
+	memset(&h->rp, 0, sizeof(h->rp));
+	h->rp.kp.addr = (kprobe_opcode_t *)addr;
+	h->rp.entry_handler = entry;
+	h->rp.handler = handler;
+	h->rp.data_size = data_size;
+	h->rp.maxactive = maxactive;
+	h->orig = addr;
+	return hk_kretprobe_add(h);
+}
+
+int hk_kretprobe_install(struct hk_kretprobe *h, const char *sym,
+			 kretprobe_handler_t handler)
+{
+	return hk_kretprobe_install_ex(h, sym, NULL, handler, 0);
+}
+
+int hk_kretprobe_install_at(struct hk_kretprobe *h, unsigned long addr,
+			    kretprobe_handler_t handler)
+{
+	return hk_kretprobe_install_ex_at(h, addr, NULL, handler, 0);
 }
 
 int hk_kretprobe_remove(struct hk_kretprobe *h)

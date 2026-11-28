@@ -19,14 +19,14 @@ struct hk_kprobe {
 };
 
 /*
- * use kprobe instead of hk_inline_hook when
+ * use kprobe instead of hk_inline_install when
  *   the target can run on another core while the detour is written, a hot path
  *   like device_add. register_kprobe arms the breakpoint under text_mutex and
  *   cpus_read_lock, the inline primitive writes text with no such cover
- *   the entry window holds an ftrace patch site, hk_inline_probe reports
+ *   the entry window holds an ftrace patch site, hk_inspect reports
  *   HK_INLINE_PATCHSITE. the relocator would move a patched call site into the
  *   trampoline and lose it, kprobe leaves the call site to ftrace
- *   the relocator refuses the first instructions, hk_inline_probe reports
+ *   the relocator refuses the first instructions, hk_inspect reports
  *   HK_INLINE_UNSUPPORTED
  *
  * the price is the handler contract: a probe observes a call, it does not
@@ -69,13 +69,13 @@ int hk_kprobe_remove(struct hk_kprobe *h);
 #ifdef HK_NO_KPROBE
 static inline void hk_kprobe_exit(void) { }
 #else
-/* unregister every tracked probe, called by hk_exit */
+/* unregister every tracked probe, called by hk_env_exit */
 void hk_kprobe_exit(void);
 #endif
 /*
  * probes the exit sweep could not take back, which are the ones whose handler is
  * still reached from kernel text: a module that owns such a probe must not be
- * unmapped, and this is what hk_exit_block counts. a remove the caller runs itself
+ * unmapped, and this is what hk_env_wait_exit checks. a remove the caller runs itself
  * answers the same question in its return value and does not add to this
  */
 /*
@@ -131,9 +131,40 @@ struct hk_kprobe_report {
  * directly. a kretprobe also needs the function entry, which register_kretprobe
  * enforces itself and this report cannot see
  */
+/* non short circuit gate bits returned by hk_kprobe_probe_gates */
+#define HK_KP_F_KERNEL_TEXT	(1U << 0)
+#define HK_KP_F_MODULE_TEXT	(1U << 1)
+#define HK_KP_F_CFI_PREFIX	(1U << 2)
+#define HK_KP_F_BLACKLISTED	(1U << 3)
+#define HK_KP_F_FTRACE		(1U << 4)
+#define HK_KP_F_UNALIGNED	(1U << 5)
+#define HK_KP_F_NOT_KERNEL	(1U << 6)
+
+#ifdef HK_NO_KPROBE
+static inline void hk_kprobe_probe_gates(unsigned long addr, const char *sym,
+					 u32 *gates_out,
+					 enum hk_kprobe_state *state_out,
+					 const char **reason_out)
+{
+	(void)addr;
+	(void)sym;
+	if (gates_out)
+		*gates_out = 0;
+	if (state_out)
+		*state_out = HK_KPROBE_UNSUPPORTED;
+	if (reason_out)
+		*reason_out = "kprobe disabled";
+}
+#else
+void hk_kprobe_probe_gates(unsigned long addr, const char *sym,
+			   u32 *gates_out, enum hk_kprobe_state *state_out,
+			   const char **reason_out);
+#endif
+
+#ifndef HK_NO_COMPAT
 int hk_kprobe_check(const char *sym, struct hk_kprobe_report *out);
-/* the same gates on an address, for a target that was never a symbol */
 int hk_kprobe_check_at(unsigned long addr, struct hk_kprobe_report *out);
+#endif
 
 /*
  * argument and return helpers for a handler on arm64. x0 to x7 carry the first
@@ -259,7 +290,7 @@ static inline void hk_regs_return(struct pt_regs *regs)
  * register is stripped before the hand over, so the replacement returns to the
  * caller and not to an address the pac prologue signed. reaching the original
  * again is the address of the probed entry: the breakpoint fires a second time and
- * the handler has to let that call through, which is what the guard of hk_redir is
+ * the handler has to let that call through, which is what the guard of hk_hook is
  * for
  */
 static inline void hk_regs_redirect(struct pt_regs *regs, unsigned long fn)

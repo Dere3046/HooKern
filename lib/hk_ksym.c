@@ -25,7 +25,7 @@ int hk_ksym_register(const struct hk_sym *table)
 		if (e->storage)
 			*e->storage = (void *)v;
 		if (!v && e->required) {
-			pr_warn("[lkmhook] sym missing %s\n", e->name);
+			hk_log(HK_LOG_WARN, "sym missing %s\n", e->name);
 			fail++;
 		}
 	}

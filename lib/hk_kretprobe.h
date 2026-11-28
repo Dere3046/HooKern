@@ -25,7 +25,7 @@ struct hk_kretprobe {
  * 1 to accept the instance and fills ri->data with data_size bytes
  *
  * the address gates are the kprobe ones, register_kretprobe registers a kprobe
- * first, so hk_kprobe_check answers for a kretprobe target too and a refused
+ * first, so hk_kprobe_probe_gates answers for a kretprobe target too and a refused
  * install logs the symbol and the gate. installs are tracked in a list and
  * removed again by hk_kretprobe_exit, there is no ceiling and no -ENOSPC,
  * -ENOMEM when the tracking node cannot be allocated and nothing is registered
@@ -33,7 +33,7 @@ struct hk_kretprobe {
  * the target has to return. a function that never returns leaks one instance
  * per call until maxactive runs out, and the probe then misses returns instead
  * of failing the install. a hot target other cores execute during
- * installation still belongs here, never to hk_inline_hook
+ * installation still belongs here, never to hk_inline_install
  *
  * the probe sits on the function entry and the kernel enforces it:
  * kprobe_on_func_entry refuses every other address, and arm64 has no
@@ -48,14 +48,12 @@ int hk_kretprobe_install_ex(struct hk_kretprobe *h, const char *sym,
 			    kretprobe_handler_t entry,
 			    kretprobe_handler_t handler,
 			    size_t data_size);
-/*
- * the same for a target the caller holds as an address, which is what a function
- * of its own needs: a completion signal has to sit on the replacement, and a
- * replacement is a pointer, not a name. the address has to be the function entry,
- * the kernel refuses every other one
- */
 int hk_kretprobe_install_at(struct hk_kretprobe *h, unsigned long addr,
 			    kretprobe_handler_t handler);
+int hk_kretprobe_install_ex_at(struct hk_kretprobe *h, unsigned long addr,
+			       kretprobe_handler_t entry,
+			       kretprobe_handler_t handler,
+			       size_t data_size);
 /*
  * unregister and drop the tracking node, a second remove is a no op. 0 when the
  * probe is gone, -ENODATA when unregister_kretprobe cannot be reached and the
@@ -71,7 +69,7 @@ int hk_kretprobe_remove(struct hk_kretprobe *h);
 #ifdef HK_NO_KRETPROBE
 static inline void hk_kretprobe_exit(void) { }
 #else
-/* unregister every tracked probe, called by hk_exit */
+/* unregister every tracked probe, called by hk_env_exit */
 void hk_kretprobe_exit(void);
 #endif
 /*
