@@ -144,9 +144,10 @@ without this points into freed memory.
 **unsigned long hk_resolve(const char *name)**
 
 queries the injected resolver during active lifecycle or `hk_env_exit`
-teardown, validating the result with `hk_addr_valid`, and follows CFI
-landing stubs (`bti` plus bare `b` hops) when needed. returns 0 when
-`name` is NULL, unresolved, invalid, or outside active lifecycle.
+teardown and returns its validated address directly; it does not follow
+CFI stubs. `hk_inline_prepare` follows branch thunks unless
+`HK_INLINE_F_NO_FOLLOW` is set. returns 0 when `name` is NULL, unresolved,
+invalid, or outside active lifecycle.
 
 **unsigned long hk_resolve_next(unsigned long addr)**
 
@@ -157,6 +158,13 @@ queries `env->resolve_next(addr)` and checks `next > addr` and
 
 allocate and free executable trampoline memory via the injected hooks or
 resolved kernel fallback.
+
+**void \*hk_exec_alloc_near(size_t size, unsigned long target)**
+
+allocates executable memory, first trying within 127 MiB of non zero
+`target` in the kernel fallback, then the full vmalloc range. the injected
+`alloc_exec` callback still takes only `size` and `alloc_arg`, so proximity
+is a hint; callers check branch range. free with `hk_exec_free`.
 
 **void hk_log(enum hk_log_level level, const char *fmt, ...)**
 
@@ -353,6 +361,15 @@ every primitive except `hk_write_direct` and `hk_write_one` may sleep and
 must run in process context. all clean dcache and invalidate icache over
 the written range and leave no mapping open on exit or error.
 
+**void hk_flush_icache_range(unsigned long start, unsigned long end)** and
+**void hk_flush_dcache(unsigned long addr, size_t len)**
+
+`hk_flush_icache_range` cleans dcache to PoU and invalidates icache over
+`[start, end)`, finishing with `dsb ish; isb`. `hk_flush_dcache` cleans
+`[addr, addr + len)` to PoU and finishes with `dsb ish`. both use cache
+line sizes from `CTR_EL0`, accept unaligned ranges and may run in atomic
+context; empty ranges do nothing.
+
 **route queries:**
 
 ```c
@@ -432,7 +449,7 @@ enum hk_hook_state {
 
 policy flags:
 
-	HK_HOOK_F_ALLOW_PAC     allow C wrapper inline hook on PAC targets
+	HK_HOOK_F_ALLOW_PAC     allow PAC C wrapper in the 20 byte inline fallback
 	HK_HOOK_F_NO_FOLLOW     patch symbol address directly without following b thunks
 	HK_HOOK_F_HAS_KCFI      emit explicit cfg->kcfi_id into inline trampoline
 	HK_HOOK_F_AUTO_KCFI     copy *(u32 *)(repl - 4) into inline trampoline
@@ -505,11 +522,14 @@ candidate list, allocates any trampoline (`inline`) or applies `adjust`
 `smp_wmb()`) before `enable` modifies kernel text or arms breakpoints.
 `enable` patches the entry (`-EAGAIN` if inline entry bytes changed since
 prepare) or registers probes and moves `h->state` to `HK_HOOK_LIVE`.
+`adjust` and `on_orig` callbacks must not synchronously invoke lifecycle APIs
+on the hook subsystem.
 
 **int hk_hook_install(struct hk_hook \*h, const struct hk_hook_cfg \*cfg)**
 
 combines `prepare` and `enable`, trying fallback candidates on failure when
-configured.
+configured. failed rollback leaves `h` tracked in `HK_HOOK_PENDING` and
+stops fallback; keep `h` alive for `remove` or exit retry.
 
 **int hk_hook_disable(struct hk_hook \*h)**,
 **int hk_hook_free(struct hk_hook \*h)** and
@@ -518,16 +538,22 @@ configured.
 `disable` restores patched text or removes probes (and drains pinned calls
 up to `100` ms on `HK_HOOK_F_PIN_MOD`, returning `-EBUSY` if busy), leaving
 state `HK_HOOK_DISABLED` or `HK_HOOK_PENDING` on failure. `free` refuses
-a `HK_HOOK_LIVE` hook (`-EBUSY`, emitting `HK_NOTICE_FREE_BEFORE_DISABLE`),
-waits RCU tasks when needed and releases resources (`HK_HOOK_IDLE`).
-`remove` runs `disable` then `free`.
+both `HK_HOOK_LIVE` and `HK_HOOK_PENDING` hooks (`-EBUSY`, emitting
+`HK_NOTICE_FREE_BEFORE_DISABLE`); pending hooks must be disabled or removed
+before freeing. it waits RCU tasks when needed and releases resources
+(`HK_HOOK_IDLE`). `remove` runs `disable` then `free`.
 
+**bool hk_hook_enter(struct hk_hook \*h)**,
 **void hk_hook_leave(struct hk_hook \*h)**,
 **unsigned int hk_hook_pending(void)** and
 **unsigned int hk_hook_inflight(void)**
 
-`hk_hook_leave` clears the `HK_HOOK_F_TASK_GUARD` entry for `current` and
-is a no op on `inline`, `CALLER_GUARD` or `NO_GUARD`. `hk_hook_pending`
+`hk_hook_enter` marks `current` on a live kprobe replacement using the task
+guard, returning true only for a new mark. use it to bypass redirection
+on a direct call to the original entry, pairing a successful enter with
+`hk_hook_leave`. redirected calls are already marked by the pre handler.
+`hk_hook_leave` clears that mark. both skip inline, pre handler probes,
+`CALLER_GUARD` and `NO_GUARD` (`enter` returns false). `hk_hook_pending`
 counts tracked hooks in `HK_HOOK_LIVE` or `HK_HOOK_PENDING` state, and
 `hk_hook_inflight` counts calls currently inside `PIN_MOD` replacements.
 
@@ -560,12 +586,19 @@ the low level instruction relocation engine behind `HK_HOOK_INLINE`.
 **int hk_inline_enable(struct hk_inline \*h)** and
 **int hk_inline_install(struct hk_inline \*h, const struct hk_inline_cfg \*cfg)**
 
-replace the 20 byte target entry (`HK_INLINE_PATCH_LEN`, 5 instructions)
-with `bti jc; ldr x17, #8; ret x17; .quad tramp` and relocate the saved
-entry instructions into an executable trampoline. `cfg` accepts target
-symbol (`sym`) or `addr`, and **exactly one** replacement shape:
-wrapper (`wrapper_sym` / `wrapper_addr`), custom asm stub (`stub_sym` /
-`stub_addr`), or built in decide filter (`decide`).
+prefer a 4 byte single instruction `B` to a nearby executable trampoline
+when the patch site is in branch range and one instruction can be
+relocated. this path preserves the entry BTI pad, handles PAC and
+Dynamic-SCS prologues, and supports short functions without a 20 byte
+entry window. `h->addr` is the actual patch site (possibly entry + 4) and
+`h->window` is 4. when this path is unavailable, automatically try the
+20 byte fallback (`HK_INLINE_PATCH_LEN`, 5 instructions):
+`bti jc; ldr x17, #8; ret x17; .quad tramp`, relocating the saved window
+into the trampoline (`h->window` is 20).
+
+`cfg` accepts target symbol (`sym`) or `addr`, and **exactly one**
+replacement shape: wrapper (`wrapper_sym` / `wrapper_addr`), custom asm
+stub (`stub_sym` / `stub_addr`), or built in decide filter (`decide`).
 
 the `decide` form invokes `hk_inline_decide_stub`, passing saved
 `x[0..7]`, `x8`, `lr` and `sp` in `struct hk_inline_regs` plus `cfg->arg`.
@@ -573,9 +606,10 @@ returning `0` reloads the (possibly edited) registers and jumps to
 `h->orig`; returning non zero returns `regs->x[0]` directly to the caller
 with original `lr` and `sp`.
 
-without `HK_INLINE_F_ALLOW_PAC`, a C wrapper target with `paciasp` or
-`pacibsp` is refused with `-EOPNOTSUPP` because the wrapper frame differs
-from the target frame. `HK_INLINE_F_NO_FOLLOW` disables following branch
+without `HK_INLINE_F_ALLOW_PAC`, the 20 byte fallback refuses a C wrapper
+target with `paciasp` or `pacibsp` (`-EOPNOTSUPP`) because the wrapper frame
+differs from the target frame. the single instruction path handles PAC
+without this flag. `HK_INLINE_F_NO_FOLLOW` disables following branch
 chains. `HK_INLINE_F_HAS_KCFI` and `HK_INLINE_F_AUTO_KCFI` populate the
 KCFI type hash word inside the trampoline. `write` overrides the default
 text patch route.
@@ -610,7 +644,7 @@ struct hk_inline_cfg {
 #define HK_INLINE_CFG_INIT { .size = sizeof(struct hk_inline_cfg) }
 ```
 
-trampoline layout (wrapper form vs stub/decide form):
+20 byte fallback trampoline layout (compact path offsets vary):
 
 ```
 wrapper form:                       stub or decide form:
@@ -769,8 +803,13 @@ NULL), extracting `signal` from `sig_arg` (default 0) and interrupted
 `cfg->adjust` accepts `hk_kprobe_adjust_pad`. callbacks run in atomic
 kprobe context (must not sleep, at most 8 matching rules fire per signal)
 with `struct hk_signal_ctx *` where editing `ctx->regs` modifies the
-signal return context. `hk_signal_exit` removes the probe and drops all
-rules; `hk_signal_pending` reports whether the probe remains armed.
+signal return context. removal (`hk_signal_remove` / `hk_sighook_del`) is
+non-blocking and safe from the callback itself; callbacks already in flight
+may still use `priv` or callback code after removal returns. callers releasing
+`priv` or unloading callback code must wait for an RCU grace period with
+`synchronize_rcu()`; `hk_sighook_exit()` also waits before returning.
+`hk_signal_exit` removes the probe and drops all rules; `hk_signal_pending`
+reports whether the probe remains armed.
 
 ## CFI bypass
 
@@ -816,10 +855,11 @@ applying `hk_kprobe_adjust_pad` on probe paths). `HK_BINDER_F_OPTIONAL_TX`
 ignores missing `binder_transaction` (-ENOENT / -ENODATA);
 `HK_BINDER_F_CFI_BYPASS` applies and rolls back `hk_cfi_patch` across
 install/remove; `HK_BINDER_F_ALLOW_PAC` forwards `HK_HOOK_F_ALLOW_PAC`.
-payload copy adapts automatically between `copy_from_kernel_nofault` and
+payload copy adapts automatically between `copy_from_user_nofault` and
 `copy_from_user` based on atomic context. `hk_binder_remove` sets draining,
 disables hooks, waits `hk_wait_tasks_rcu` and inflight `active` drain,
-and frees hooks.
+and frees hooks. callbacks run on the intercepted Binder paths and must not
+synchronously invoke binder lifecycle APIs on the same instance or subsystem.
 
 ## LSM hook
 
