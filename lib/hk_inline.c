@@ -40,8 +40,9 @@
 #define HK_INS_BLR_X17 0xD63F0220
 #define HK_INS_NOP 0xD503201F
 #define HK_INS_BTI_JC 0xD50324DF
-#define HK_INS_BR_ANY 0xD61F0000
-#define HK_INS_BR_MASK 0xFFFFFC1F
+#define HK_INS_XPACLRI 0xD50320FFu
+#define HK_INS_PACIASP 0xD503233Fu
+#define HK_INS_PACIBSP 0xD503237Fu
 #define HK_INS_BRK_ANY 0xD4200000
 #define HK_INS_BRK_MASK 0xFFE00000
 #define HK_INS_MOV_MASK 0x7F800000
@@ -81,6 +82,37 @@ struct hk_inline_pending {
 };
 
 static LIST_HEAD(g_inline_pending);
+
+struct hk_inline_freeing {
+	struct list_head list;
+	struct hk_inline *hook;
+};
+
+static LIST_HEAD(g_inline_freeing);
+
+static bool hk_inline_is_freeing_locked(const struct hk_inline *h)
+{
+	struct hk_inline_freeing *freeing;
+
+	list_for_each_entry(freeing, &g_inline_freeing, list) {
+		if (freeing->hook == h)
+			return true;
+	}
+	return false;
+}
+
+static void hk_inline_pending_add_locked(struct hk_inline *h);
+
+/* shared BTI page guards, protected by g_inline_lock */
+struct hk_bti_page {
+	struct list_head list;
+	unsigned long page;
+	unsigned long *ptep;
+	unsigned long orig_pte;
+	u32 refcnt;
+};
+
+static LIST_HEAD(g_bti_pages);
 
 typedef enum {
 	HK_INST_B = 1,
@@ -152,14 +184,34 @@ static __nocfi long hk_sext(u64 v, int bits)
 	return (long)v;
 }
 
-static __nocfi u32 hk_enc_movz(u32 rd, u32 imm, u32 hw)
+static bool hk_can_branch_b(unsigned long from, unsigned long to)
 {
-	return 0xD2800000 | (hw << 21) | ((imm & 0xFFFF) << 5) | rd;
+	s64 diff = (s64)to - (s64)from;
+
+	return !(from & 3) && !(to & 3) &&
+	       diff >= -0x08000000LL && diff <= 0x07FFFFFCLL;
 }
 
-static __nocfi u32 hk_enc_movk(u32 rd, u32 imm, u32 hw)
+static u32 hk_enc_b(unsigned long from, unsigned long to)
 {
-	return 0xF2800000 | (hw << 21) | ((imm & 0xFFFF) << 5) | rd;
+	return 0x14000000u |
+	       ((u32)(((s64)to - (s64)from) >> 2) & 0x03FFFFFFu);
+}
+
+static __nocfi bool hk_is_br(u32 insn)
+{
+	return hk_insn_is_br(insn);
+}
+
+static __nocfi bool hk_is_brk(u32 insn)
+{
+	return (insn & HK_INS_BRK_MASK) == HK_INS_BRK_ANY;
+}
+
+/* hint space includes the bti landing pads */
+static __nocfi bool hk_is_pad(u32 insn)
+{
+	return (insn & 0xFFFFF01F) == 0xD503201F;
 }
 
 static bool hk_is_b(u32 insn)
@@ -366,15 +418,6 @@ static __nocfi int hk_relo_branch(struct hk_relo_ctx *c, u64 addr)
 			    hk_relo_use_br(c->hook, c->ret_mode, addr));
 }
 
-static __nocfi int hk_relo_abs_jump(struct hk_relo_ctx *c, u64 target)
-{
-	c->dst[c->count++] = HK_INS_LDR_X17;
-	c->dst[c->count++] = HK_INS_RET_X17;
-	c->dst[c->count++] = target & 0xFFFFFFFF;
-	c->dst[c->count++] = target >> 32;
-	return 0;
-}
-
 static __nocfi int hk_relo_b(struct hk_relo_ctx *c, u32 insn,
 			     hk_inst_type_t type)
 {
@@ -382,9 +425,9 @@ static __nocfi int hk_relo_b(struct hk_relo_ctx *c, u32 insn,
 	u64 addr;
 
 	if (type == HK_INST_BC)
-		disp = hk_sext((insn >> 5) & 0x7FFFF, 19) << 2;
+		disp = (u64)hk_sext((insn >> 5) & 0x7FFFF, 19) * 4;
 	else
-		disp = hk_sext(insn & 0x03FFFFFF, 26) << 2;
+		disp = (u64)hk_sext(insn & 0x03FFFFFF, 26) * 4;
 	addr = c->inst_addr + disp;
 	addr = hk_relo_in_tramp(c, addr);
 
@@ -435,15 +478,12 @@ static __nocfi int hk_relo_adr(struct hk_relo_ctx *c, u32 insn,
 
 	if (type == HK_INST_ADR) {
 		addr = c->inst_addr + hk_adr_imm(insn);
-	} else {
-		/*
-		 * the immediate of adrp counts pages, so the byte offset is that
-		 * count times the page size, not the count itself
-		 */
-		addr = (c->inst_addr & ~0xFFFUL) +
-		       (u64)(hk_adr_imm(insn) * 4096);
 		if (hk_in_tramp(c, addr))
 			return -EOPNOTSUPP;
+	} else {
+		/* adrp names a page, not the overwritten instruction */
+		addr = (c->inst_addr & ~0xFFFUL) +
+		       (u64)(hk_adr_imm(insn) * 4096);
 	}
 	c->dst[c->count++] = 0x58000040 | xd;
 	c->dst[c->count++] = HK_INS_B_X12;
@@ -472,8 +512,13 @@ static __nocfi int hk_relo_ldr(struct hk_relo_ctx *c, u32 insn,
 			op = 0xF9400000;
 		else
 			op = 0xB9800000;
-		c->dst[c->count++] = 0x58000060 | rt;
-		c->dst[c->count++] = op | rt | (rt << 5);
+		if (rt == 31) {
+			c->dst[c->count++] = HK_INS_NOP;
+			c->dst[c->count++] = HK_INS_NOP;
+		} else {
+			c->dst[c->count++] = 0x58000060 | rt;
+			c->dst[c->count++] = op | rt | (rt << 5);
+		}
 		c->dst[c->count++] = 0x14000003;
 		c->dst[c->count++] = addr & 0xFFFFFFFF;
 		c->dst[c->count++] = addr >> 32;
@@ -493,7 +538,7 @@ static __nocfi int hk_relo_ldr(struct hk_relo_ctx *c, u32 insn,
 			op = 0xFD400220;
 		else
 			op = 0x3DC00220;
-		c->dst[c->count++] = 0xA93F47F0;
+		c->dst[c->count++] = 0xA9BF47F0;
 		c->dst[c->count++] = 0x58000091;
 		c->dst[c->count++] = op | rt;
 		c->dst[c->count++] = 0xA8C147F0;
@@ -666,56 +711,56 @@ static int hk_engine_write_by(const struct hk_inline *h, void *dst,
 	return hk_write_text(dst, src, len);
 }
 
+/* ownership helpers below require g_inline_lock */
+static const struct hk_inline_own *hk_inline_owner(const struct hk_inline *h)
+{
+	const struct hk_inline_own *ent;
+
+	list_for_each_entry(ent, &g_inline_owned, list) {
+		if (ent->hook == h)
+			return ent;
+	}
+	return NULL;
+}
+
 static int hk_inline_own(struct hk_inline *h, const char *sym,
 			 unsigned long start, u32 len)
 {
 	const struct hk_inline_own *other;
 	struct hk_inline_own *own;
-	struct hk_inline_own *ent;
 
-	mutex_lock(&g_inline_lock);
-	list_for_each_entry(ent, &g_inline_owned, list) {
-		if (ent->hook != h)
-			continue;
+	if (hk_inline_owner(h)) {
 		hk_log(HK_LOG_WARN, "inline %s already installed\n",
 		       sym ? sym : "?");
-		mutex_unlock(&g_inline_lock);
 		return -EBUSY;
 	}
 	other = hk_inline_overlap(start, len);
 	if (other) {
 		hk_inline_report("inline", sym, start, len, other);
-		mutex_unlock(&g_inline_lock);
 		return -EBUSY;
 	}
 
 	own = kzalloc(sizeof(*own), GFP_KERNEL);
-	if (!own) {
-		mutex_unlock(&g_inline_lock);
+	if (!own)
 		return -ENOMEM;
-	}
 	own->hook = h;
 	own->start = start;
 	own->len = len;
 	list_add(&own->list, &g_inline_owned);
-	mutex_unlock(&g_inline_lock);
 	return 0;
 }
 
-static void hk_inline_release(const struct hk_inline *h)
+static void hk_inline_release_locked(const struct hk_inline *h)
 {
 	struct hk_inline_own *ent;
 
-	mutex_lock(&g_inline_lock);
 	list_for_each_entry(ent, &g_inline_owned, list) {
 		if (ent->hook != h)
 			continue;
 		list_del(&ent->list);
-		mutex_unlock(&g_inline_lock);
 		kfree(ent);
 		return;
 	}
-	mutex_unlock(&g_inline_lock);
 }
 
 static int hk_inline_collide(const char *sym, unsigned long start, u32 len,
@@ -737,15 +782,23 @@ static int hk_inline_collide(const char *sym, unsigned long start, u32 len,
 
 static unsigned long *hk_pte_of(unsigned long addr)
 {
+	static struct mm_struct *cached_init_mm;
 	struct mm_struct *mm;
 	pgd_t *pgd;
 	p4d_t *p4d;
 	pud_t *pud;
 	pmd_t *pmd;
+	pte_t *ptep;
 
-	mm = (struct mm_struct *)hk_resolve("init_mm");
-	if (!mm || !hk_addr_valid((unsigned long)mm))
+	if (!hk_ker_addr_ok(addr))
 		return NULL;
+	mm = READ_ONCE(cached_init_mm);
+	if (!mm) {
+		mm = (struct mm_struct *)hk_resolve("init_mm");
+		if (!mm || !hk_ker_addr_ok((unsigned long)mm))
+			return NULL;
+		WRITE_ONCE(cached_init_mm, mm);
+	}
 	pgd = pgd_offset(mm, addr);
 	if (pgd_none(*pgd) || pgd_bad(*pgd))
 		return NULL;
@@ -758,7 +811,10 @@ static unsigned long *hk_pte_of(unsigned long addr)
 	pmd = pmd_offset(pud, addr);
 	if (pmd_none(*pmd) || pmd_bad(*pmd))
 		return NULL;
-	return (unsigned long *)pte_offset_kernel(pmd, addr);
+	ptep = pte_offset_kernel(pmd, addr);
+	if (!pte_present(READ_ONCE(*ptep)))
+		return NULL;
+	return (unsigned long *)ptep;
 }
 
 /*
@@ -784,6 +840,7 @@ static int hk_inline_short(const u32 *win, unsigned int words)
 static int hk_bti_guard_track(struct hk_inline *h, unsigned long addr)
 {
 	struct hk_inline_guard *guard;
+	struct hk_bti_page *bp;
 	unsigned long page = addr & PAGE_MASK;
 	unsigned long *ptep;
 	unsigned long pte;
@@ -795,6 +852,12 @@ static int hk_bti_guard_track(struct hk_inline *h, unsigned long addr)
 	}
 	if (h->guard_count >= HK_INLINE_GUARD_MAX)
 		return -ENOSPC;
+	list_for_each_entry(bp, &g_bti_pages, list) {
+		if (bp->page != page)
+			continue;
+		bp->refcnt++;
+		goto record;
+	}
 	ptep = hk_pte_of(page);
 	if (!ptep)
 		return -EFAULT;
@@ -804,13 +867,13 @@ static int hk_bti_guard_track(struct hk_inline *h, unsigned long addr)
 	/* live contiguous mappings cannot drop GP on a single 4KB entry safely */
 	if (pte & PTE_CONT)
 		return -EOPNOTSUPP;
-
-	guard = &h->guard[h->guard_count++];
-	guard->page = page;
-	guard->ptep = ptep;
-	guard->pte = pte;
-	guard->had_gp = true;
-	guard->active = true;
+	bp = kzalloc(sizeof(*bp), GFP_KERNEL);
+	if (!bp)
+		return -ENOMEM;
+	bp->page = page;
+	bp->ptep = ptep;
+	bp->orig_pte = pte;
+	bp->refcnt = 1;
 	/*
 	 * the guarded bit is part of the translation, so the entry alone is not
 	 * enough: without the invalidation a cpu keeps the old translation and the
@@ -826,31 +889,43 @@ static int hk_bti_guard_track(struct hk_inline *h, unsigned long addr)
 		__flush_tlb_kernel_pgtable(page);
 		dsb(ish);
 		isb();
-		guard->active = false;
-		h->guard_count--;
+		kfree(bp);
 		return -EFAULT;
 	}
+	list_add(&bp->list, &g_bti_pages);
+record:
+	guard = &h->guard[h->guard_count++];
+	guard->page = page;
+	guard->ptep = bp->ptep;
+	guard->pte = bp->orig_pte;
+	guard->had_gp = true;
+	guard->active = true;
 	return 0;
 }
 
-static void hk_bti_guard_restore(struct hk_inline *h)
+static void hk_bti_guard_restore_locked(struct hk_inline_guard *guards, u32 count)
 {
-	unsigned long *ptep;
+	struct hk_bti_page *bp;
 	u32 i;
 
-	for (i = 0; i < h->guard_count; i++) {
-		if (!h->guard[i].active)
+	for (i = 0; i < count; i++) {
+		if (!guards[i].active)
 			continue;
-		ptep = h->guard[i].ptep;
-		if (!ptep)
-			continue;
-		WRITE_ONCE(*ptep, h->guard[i].pte);
-		__flush_tlb_kernel_pgtable(h->guard[i].page);
-		dsb(ish);
-		isb();
-		h->guard[i].active = false;
+		list_for_each_entry(bp, &g_bti_pages, list) {
+			if (bp->page != guards[i].page)
+				continue;
+			if (!--bp->refcnt) {
+				WRITE_ONCE(*bp->ptep, bp->orig_pte);
+				__flush_tlb_kernel_pgtable(bp->page);
+				dsb(ish);
+				isb();
+				list_del(&bp->list);
+				kfree(bp);
+			}
+			break;
+		}
+		guards[i].active = false;
 	}
-	h->guard_count = 0;
 }
 
 static void hk_inline_clear_fields(struct hk_inline *h)
@@ -873,6 +948,64 @@ static void hk_inline_clear_fields(struct hk_inline *h)
 	memset(&h->writer, 0, sizeof(h->writer));
 }
 
+static __nocfi u32 hk_stub_rn(u32 insn);
+static __nocfi u32 hk_stub_rd(u32 insn);
+
+static void hk_inline_save_insn(struct hk_inline *h, unsigned int index,
+				u32 insn)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		h->saved[index * 4 + i] = (insn >> (i * 8)) & 0xFF;
+}
+
+static bool hk_inline_stub_term(u32 insn, u32 rd)
+{
+	return hk_is_brk(insn) ||
+	       ((hk_is_br(insn) ||
+		 (insn & HK_INSN_RET_MASK) == HK_INSN_RET_VAL) &&
+		hk_stub_rn(insn) == rd);
+}
+
+static bool hk_inline_br_stub(const u32 *win, unsigned int count)
+{
+	unsigned int first = hk_is_pad(win[0]);
+	unsigned int i;
+	u32 rd;
+
+	if (first >= count)
+		return false;
+	if (hk_is_br(win[first]) || hk_is_brk(win[first]))
+		return true;
+	if (first + 1 >= count)
+		return false;
+	if (hk_insn_type(win[first]) == HK_INST_LDR_64) {
+		rd = hk_stub_rd(win[first]);
+		if (hk_inline_stub_term(win[first + 1], rd))
+			return true;
+	}
+	if ((win[first] & HK_INS_MOV_MASK) != HK_INS_MOVZ)
+		return false;
+	rd = hk_stub_rd(win[first]);
+	for (i = first + 1; i < count; i++) {
+		if (hk_inline_stub_term(win[i], rd))
+			return true;
+		if ((win[i] & HK_INS_MOV_MASK) != HK_INS_MOVK ||
+		    hk_stub_rd(win[i]) != rd)
+			break;
+	}
+	return false;
+}
+
+static int hk_inline_write_tramp(const struct hk_inline *h, void *dst,
+				 const void *src, size_t len)
+{
+	if (!h->has_writer && hk_va_writable((unsigned long)dst))
+		return hk_write_direct(dst, src, len);
+	return hk_engine_write_by(h, dst, src, len);
+}
+
 static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 				   unsigned long target, unsigned long addr,
 				   bool detect_pac, u32 kcfi_id, u32 flags,
@@ -882,15 +1015,32 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 {
 	struct hk_relo_ctx ctx;
 	u32 *tramp;
-	unsigned long mem;
+	unsigned long mem = 0;
+	unsigned long patch_addr;
+	unsigned long cont_pc;
 	u32 saved[HK_INLINE_ENTRY_MAX];
 	const char *label = sym ? sym : "?";
+	u32 w0;
+	u32 w1 = 0;
+	u32 patch_insn = 0;
+	u32 pad_pac = 0;
+	u32 pos;
+	u32 orig_off;
+	u32 word_count;
+	bool have_w1;
+	bool br_stub;
+	bool use_compact = false;
+	bool need_xpac = false;
+	bool owned = false;
 	u32 i;
 	int ret;
 
+	if (hk_inline_owner(h))
+		return -EBUSY;
 	hk_inline_clear_fields(h);
 	h->ret_mode = ret_mode;
 	h->flags = flags;
+	h->name = sym;
 	if (writer) {
 		h->has_writer = true;
 		h->writer = *writer;
@@ -898,42 +1048,192 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 	if (in)
 		h->ctx = *in;
 	tramp = kzalloc(256, GFP_KERNEL);
-	if (!tramp)
+	if (!tramp) {
+		hk_inline_clear_fields(h);
 		return -ENOMEM;
+	}
 
 	if (!target || !hk_insn_addr_ok(target)) {
 		hk_log(HK_LOG_WARN,
 		       "inline target 0x%lx is not a valid kernel text addr\n",
 		       target);
 		ret = -ENODATA;
-		goto err_free;
+		goto err;
+	}
+	ret = hk_fetch_insn(addr, &w0);
+	if (ret) {
+		hk_log(HK_LOG_WARN, "inline %s entry is not readable\n", label);
+		ret = -EFAULT;
+		goto err;
+	}
+	saved[0] = w0;
+	word_count = 1;
+	for (i = 1; i < HK_INLINE_ENTRY_MAX; i++) {
+		ret = hk_fetch_insn(addr + i * 4, &saved[i]);
+		if (ret)
+			break;
+		word_count++;
+	}
+	have_w1 = word_count >= 2;
+	if (have_w1)
+		w1 = saved[1];
+	for (i = 0; i < word_count; i++)
+		hk_inline_save_insn(h, i, saved[i]);
+
+	br_stub = hk_inline_br_stub(saved, word_count);
+	if (w0 == HK_INS_MOV_X9_LR ||
+	    (hk_is_pad(w0) && have_w1 && w1 == HK_INS_MOV_X9_LR) ||
+	    br_stub) {
+		ret = -EOPNOTSUPP;
+		goto err;
+	} else if (hk_insn_is_bti(w0) && have_w1 &&
+		   (w1 == HK_INS_PACIASP || w1 == HK_INS_PACIBSP)) {
+		patch_addr = addr + 4;
+		patch_insn = w1;
+		pad_pac = 0;
+		use_compact = true;
+	} else if (hk_insn_is_bti(w0) && have_w1 &&
+		   !hk_insn_is_pad(w1) && !hk_is_brk(w1) && !hk_is_br(w1)) {
+		patch_addr = addr + 4;
+		patch_insn = w1;
+		pad_pac = 0;
+		use_compact = true;
+	} else if ((w0 == HK_INS_PACIASP || w0 == HK_INS_PACIBSP) &&
+		   have_w1 && !hk_insn_is_pad(w1) && !hk_is_brk(w1) &&
+		   !hk_is_br(w1) && hk_insn_type(w1) != HK_INST_BL) {
+		patch_addr = addr + 4;
+		patch_insn = w1;
+		need_xpac = true;
+		pad_pac = w0;
+		use_compact = true;
+	} else if (!hk_insn_is_pad(w0) && !hk_is_brk(w0) &&
+		   !hk_is_br(w0)) {
+		patch_addr = addr;
+		patch_insn = w0;
+		use_compact = true;
 	}
 
-	for (i = 0; i < HK_INLINE_ENTRY_MAX; i++) {
-		ret = hk_fetch_insn(addr + i * 4, &saved[i]);
-		if (ret) {
-			hk_log(HK_LOG_WARN, "inline %s entry is not readable\n",
-			       label);
-			ret = -EFAULT;
-			goto err_free;
-		}
-		h->saved[i * 4] = saved[i] & 0xFF;
-		h->saved[i * 4 + 1] = (saved[i] >> 8) & 0xFF;
-		h->saved[i * 4 + 2] = (saved[i] >> 16) & 0xFF;
-		h->saved[i * 4 + 3] = (saved[i] >> 24) & 0xFF;
+	patch_addr = use_compact ? patch_addr : addr;
+	mem = (unsigned long)hk_exec_alloc_near(HK_TRAMP_SIZE, patch_addr);
+	if (!mem) {
+		hk_log(HK_LOG_WARN, "inline exec alloc %s failed\n", label);
+		ret = -ENOMEM;
+		goto err;
 	}
+	h->mem = (void *)mem;
+	h->mem_size = HK_TRAMP_SIZE;
+
+	if (use_compact && hk_can_branch_b(patch_addr, mem)) {
+		ret = hk_inline_own(h, label, patch_addr, 4);
+		if (ret)
+			goto err;
+		owned = true;
+		if (patch_addr != addr)
+			memmove(h->saved, h->saved + 4,
+				HK_INLINE_PATCH_LEN - 4);
+		hk_inline_save_insn(h, 0, patch_insn);
+		h->addr = patch_addr;
+		h->window = 4;
+
+		pos = 0;
+		tramp[pos++] = HK_INS_BTI_JC;
+		if (need_xpac)
+			tramp[pos++] = HK_INS_XPACLRI;
+		if (in) {
+			tramp[pos++] = HK_INS_LDR_X17_P12;
+			tramp[pos++] = HK_INS_LDR_X16_P12;
+			tramp[pos++] = HK_INS_BR_X16;
+			tramp[pos++] = (unsigned long)&h->ctx & 0xFFFFFFFF;
+			tramp[pos++] = (unsigned long)&h->ctx >> 32;
+			tramp[pos++] = target & 0xFFFFFFFF;
+			tramp[pos++] = target >> 32;
+		} else {
+			cont_pc = mem + pos * 4;
+			if (hk_can_branch_b(cont_pc, target)) {
+				tramp[pos] = hk_enc_b(cont_pc, target);
+				pos++;
+			} else {
+				tramp[pos++] = HK_INS_LDR_X17;
+				tramp[pos++] = HK_INS_RET_X17;
+				tramp[pos++] = target & 0xFFFFFFFF;
+				tramp[pos++] = target >> 32;
+			}
+		}
+		tramp[pos++] = kcfi_id ? kcfi_id : HK_INS_NOP;
+		orig_off = pos * 4;
+		tramp[pos++] = HK_INS_BTI_JC;
+		if (pad_pac)
+			tramp[pos++] = pad_pac;
+
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.dst = tramp + pos;
+		ctx.src = h->saved;
+		ctx.inst_addr = patch_addr;
+		ctx.tramp_start = patch_addr;
+		ctx.tramp_end = patch_addr + 4;
+		ctx.backup_start = mem + pos * 4;
+		ctx.hook = h;
+		ctx.ret_mode = ret_mode;
+		ret = hk_relo_inst(&ctx, patch_insn);
+		if (ret) {
+			hk_log(HK_LOG_WARN,
+			       "inline relo %s compact insn refused %d\n",
+			       label, ret);
+			hk_bti_guard_restore_locked(h->guard, h->guard_count);
+			h->guard_count = 0;
+			hk_inline_release_locked(h);
+			owned = false;
+			h->addr = 0;
+			h->orig = 0;
+			h->window = 0;
+			use_compact = false;
+			ret = 0;
+		} else {
+			cont_pc = mem + (pos + ctx.count) * 4;
+			if (hk_can_branch_b(cont_pc, patch_addr + 4)) {
+				ctx.dst[ctx.count] =
+					hk_enc_b(cont_pc, patch_addr + 4);
+				ctx.count++;
+			} else {
+				h->use_br_x17 = hk_relo_use_br(h, ret_mode,
+							       patch_addr + 4);
+				ret = hk_relo_stub(&ctx, patch_addr + 4,
+						   h->use_br_x17);
+				if (ret)
+					goto err;
+			}
+			h->orig = mem + orig_off;
+			if (in)
+				h->ctx.tramp = h->orig;
+			ret = hk_inline_write_tramp(h, (void *)mem, tramp,
+						    (pos + ctx.count) * 4);
+			if (ret)
+				goto err;
+			h->disabled = true;
+			/* publish the completed trampoline */
+			smp_wmb();
+			kfree(tramp);
+			return 0;
+		}
+	}
+
+	if (word_count < HK_INLINE_ENTRY_MAX) {
+		ret = -EFAULT;
+		goto err;
+	}
+	for (i = 0; i < HK_INLINE_ENTRY_MAX; i++)
+		hk_inline_save_insn(h, i, saved[i]);
 	ret = hk_inline_short(saved, HK_INLINE_ENTRY_MAX);
 	if (ret) {
 		hk_log(HK_LOG_WARN,
 		       "inline %s is shorter than the window, breakpoint route\n",
 		       label);
-		goto err_free;
+		goto err;
 	}
-
-	/* c wrapper signs wrapper frame so target autiasp rejects wrapped frame */
 	if (detect_pac) {
 		for (i = 0; i < HK_INLINE_ENTRY_MAX; i++) {
-			if (saved[i] == 0xD503233F || saved[i] == 0xD503237F)
+			if (saved[i] == HK_INS_PACIASP ||
+			    saved[i] == HK_INS_PACIBSP)
 				break;
 		}
 		if (i < HK_INLINE_ENTRY_MAX) {
@@ -941,21 +1241,26 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 			       "inline %s has a pac prologue, refusing the c wrapper form\n",
 			       label);
 			ret = -EOPNOTSUPP;
-			goto err_free;
+			goto err;
 		}
 	}
-
-	mem = (unsigned long)hk_exec_alloc(HK_TRAMP_SIZE);
-	if (!mem) {
-		hk_log(HK_LOG_WARN, "inline exec alloc %s failed\n", label);
-		ret = -ENOMEM;
-		goto err_free;
-	}
-	h->mem = (void *)mem;
-	h->mem_size = HK_TRAMP_SIZE;
+	ret = hk_inline_own(h, label, addr, HK_INLINE_PATCH_LEN);
+	if (ret)
+		goto err;
+	owned = true;
 	h->addr = addr;
 	h->window = HK_INLINE_PATCH_LEN;
-	h->name = sym;
+	if (!h->mem) {
+		mem = (unsigned long)hk_exec_alloc_near(HK_TRAMP_SIZE, addr);
+		if (!mem) {
+			hk_log(HK_LOG_WARN, "inline exec alloc %s failed\n", label);
+			ret = -ENOMEM;
+			goto err;
+		}
+		h->mem = (void *)mem;
+		h->mem_size = HK_TRAMP_SIZE;
+	}
+	mem = (unsigned long)h->mem;
 
 	if (in) {
 		tramp[0] = HK_INS_BTI_JC;
@@ -994,7 +1299,7 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 		if (ret) {
 			hk_log(HK_LOG_WARN, "inline relo %s insn %u refused %d\n",
 			       label, i, ret);
-			goto err_guard;
+			goto err;
 		}
 	}
 
@@ -1002,32 +1307,35 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 	h->use_br_x17 = hk_relo_use_br(h, ret_mode, addr + HK_INLINE_PATCH_LEN);
 	ret = hk_relo_stub(&ctx, addr + HK_INLINE_PATCH_LEN, h->use_br_x17);
 	if (ret)
-		goto err_guard;
+		goto err;
 
-	ret = hk_engine_write_by(h, (void *)mem, tramp,
-				 ctx.count * 4 +
-				 (in ? HK_INLINE_CTX_BYTES :
-				  HK_INLINE_WRAP_BYTES));
+	ret = hk_inline_write_tramp(h, (void *)mem, tramp,
+				    ctx.count * 4 +
+				    (in ? HK_INLINE_CTX_BYTES :
+				     HK_INLINE_WRAP_BYTES));
 	if (ret)
-		goto err_guard;
+		goto err;
 
 	h->orig = mem + (in ? HK_INLINE_CTX_ORIG : HK_INLINE_WRAP_ORIG);
 	if (in)
 		h->ctx.tramp = h->orig;
 	h->disabled = true;
+	/* publish the completed trampoline */
 	smp_wmb();
-
 	kfree(tramp);
 	return 0;
 
-err_guard:
-	hk_bti_guard_restore(h);
-	hk_exec_free(h->mem, h->mem_size);
-	h->mem = NULL;
-	h->mem_size = 0;
-	h->addr = 0;
+err:
+	if (h->guard_count) {
+		hk_bti_guard_restore_locked(h->guard, h->guard_count);
+		h->guard_count = 0;
+	}
+	if (owned)
+		hk_inline_release_locked(h);
+	if (h->mem)
+		hk_exec_free(h->mem, h->mem_size);
+	hk_inline_clear_fields(h);
 	hk_log(HK_LOG_WARN, "inline %s failed %d\n", label, ret);
-err_free:
 	kfree(tramp);
 	return ret;
 }
@@ -1086,15 +1394,21 @@ static __nocfi int hk_inline_resolve_target(const struct hk_inline_cfg *in,
 	return 0;
 }
 
-__nocfi int hk_inline_prepare(struct hk_inline *h,
-			      const struct hk_inline_cfg *cfg)
+static __nocfi noinline void
+hk_inline_call_orig(void (*fn)(unsigned long, void *), unsigned long orig,
+		    void *arg)
+{
+	fn(orig, arg);
+}
+
+__nocfi noinline int hk_inline_prepare(struct hk_inline *h,
+				       const struct hk_inline_cfg *cfg)
 {
 	struct hk_inline_cfg in;
 	struct hk_inline_ctx ctx_in;
 	enum hk_inline_ret_mode ret_mode;
 	unsigned long addr = 0;
 	unsigned long target = 0;
-	const char *label;
 	bool is_wrapper = false;
 	u32 kcfi_id = 0;
 	int ret;
@@ -1142,28 +1456,29 @@ __nocfi int hk_inline_prepare(struct hk_inline *h,
 					 sizeof(kcfi_id));
 	}
 
-	label = in.sym ? in.sym : "addr";
-	ret = hk_inline_own(h, label, addr, HK_INLINE_PATCH_LEN);
-	if (ret)
-		return ret;
-
 	mutex_lock(&g_inline_lock);
+	if (hk_inline_is_freeing_locked(h)) {
+		mutex_unlock(&g_inline_lock);
+		return -EBUSY;
+	}
+	if (hk_inline_owner(h)) {
+		mutex_unlock(&g_inline_lock);
+		return -EBUSY;
+	}
 	ret = hk_inline_stage(h, in.sym, target, addr,
 			      is_wrapper && !(in.flags & HK_INLINE_F_ALLOW_PAC),
 			      kcfi_id, in.flags, ret_mode,
 			      is_wrapper ? NULL : &ctx_in, in.write);
 	mutex_unlock(&g_inline_lock);
-	if (ret) {
-		hk_inline_release(h);
+	if (ret)
 		return ret;
-	}
 
 	if (in.orig_out) {
 		WRITE_ONCE(*in.orig_out, (void *)h->orig);
 		smp_wmb();
 	}
 	if (in.on_orig) {
-		in.on_orig(h->orig, in.orig_arg);
+		hk_inline_call_orig(in.on_orig, h->orig, in.orig_arg);
 		smp_wmb();
 	}
 	return 0;
@@ -1171,43 +1486,79 @@ __nocfi int hk_inline_prepare(struct hk_inline *h,
 
 int hk_inline_enable(struct hk_inline *h)
 {
+	const struct hk_inline_own *own;
 	u32 detour[HK_INLINE_ENTRY_MAX];
 	u8 cur[HK_INLINE_PATCH_LEN];
+	bool acquired = false;
 	int ret;
 
 	mutex_lock(&g_inline_lock);
-	if (!h || !h->addr || !h->mem) {
+	if (!h) {
 		mutex_unlock(&g_inline_lock);
 		return -EINVAL;
+	}
+	if (hk_inline_is_freeing_locked(h)) {
+		mutex_unlock(&g_inline_lock);
+		return -EBUSY;
+	}
+	if (!h->addr || !h->mem) {
+		mutex_unlock(&g_inline_lock);
+		return -EINVAL;
+	}
+	if (h->window != 4 && h->window != HK_INLINE_PATCH_LEN) {
+		mutex_unlock(&g_inline_lock);
+		return -EINVAL;
+	}
+	own = hk_inline_owner(h);
+	if (!own) {
+		ret = hk_inline_own(h, h->name, h->addr, h->window);
+		if (ret) {
+			mutex_unlock(&g_inline_lock);
+			return ret;
+		}
+		acquired = true;
+	} else if (own->start != h->addr || own->len != h->window) {
+		mutex_unlock(&g_inline_lock);
+		return -EBUSY;
 	}
 	if (!h->disabled) {
 		mutex_unlock(&g_inline_lock);
 		return 0;
 	}
-	if (hk_read_code(h->addr, cur, sizeof(cur))) {
-		mutex_unlock(&g_inline_lock);
-		return -EFAULT;
+	if (hk_read_code(h->addr, cur, h->window)) {
+		ret = -EFAULT;
+		goto err_owner;
 	}
-	if (memcmp(cur, h->saved, sizeof(cur))) {
-		mutex_unlock(&g_inline_lock);
+	if (memcmp(cur, h->saved, h->window)) {
 		hk_log(HK_LOG_WARN, "inline %s entry changed since prepare\n",
 		       h->name ? h->name : "?");
-		return -EAGAIN;
+		ret = -EAGAIN;
+		goto err_owner;
 	}
 
-	/* written in one patch call so running cores never observe half detour */
-	detour[0] = HK_INS_BTI_JC;
-	detour[1] = HK_INS_LDR_X17;
-	detour[2] = HK_INS_RET_X17;
-	detour[3] = (unsigned long)h->mem & 0xFFFFFFFF;
-	detour[4] = (unsigned long)h->mem >> 32;
-	ret = hk_engine_write_by(h, (void *)h->addr, detour,
-				 HK_INLINE_PATCH_LEN);
+	if (h->window == 4) {
+		detour[0] = hk_enc_b(h->addr, (unsigned long)h->mem);
+	} else {
+		detour[0] = HK_INS_BTI_JC;
+		detour[1] = HK_INS_LDR_X17;
+		detour[2] = HK_INS_RET_X17;
+		detour[3] = (unsigned long)h->mem & 0xFFFFFFFF;
+		detour[4] = (unsigned long)h->mem >> 32;
+	}
+	ret = hk_engine_write_by(h, (void *)h->addr, detour, h->window);
 	if (ret) {
-		hk_engine_write_by(h, (void *)h->addr, h->saved,
-				   HK_INLINE_PATCH_LEN);
-		mutex_unlock(&g_inline_lock);
-		return -EIO;
+		int ret2;
+
+		ret2 = hk_engine_write_by(h, (void *)h->addr, h->saved,
+					  h->window);
+		if (ret2) {
+			acquired = false;
+			h->disabled = false;
+			h->pending = true;
+			hk_inline_pending_add_locked(h);
+		}
+		ret = -EIO;
+		goto err_owner;
 	}
 	h->disabled = false;
 	mutex_unlock(&g_inline_lock);
@@ -1216,6 +1567,12 @@ int hk_inline_enable(struct hk_inline *h)
 	       h->name ? h->name : "addr", h->addr, (unsigned long)h->mem,
 	       h->use_br_x17 ? 1 : 0);
 	return 0;
+
+err_owner:
+	if (acquired)
+		hk_inline_release_locked(h);
+	mutex_unlock(&g_inline_lock);
+	return ret;
 }
 
 int hk_inline_install(struct hk_inline *h, const struct hk_inline_cfg *cfg)
@@ -1227,7 +1584,8 @@ int hk_inline_install(struct hk_inline *h, const struct hk_inline_cfg *cfg)
 		return ret;
 	ret = hk_inline_enable(h);
 	if (ret) {
-		hk_inline_free(h);
+		if (!READ_ONCE(h->pending))
+			hk_inline_free(h);
 		return ret;
 	}
 	return 0;
@@ -1272,73 +1630,92 @@ __nocfi int hk_inline_hook(struct hk_inline *h, const char *sym,
 int hk_inline_disable(struct hk_inline *h)
 {
 	mutex_lock(&g_inline_lock);
-	if (!h || !h->addr) {
+	if (!h) {
 		mutex_unlock(&g_inline_lock);
 		return -EINVAL;
 	}
-	if (h->disabled) {
+	if (hk_inline_is_freeing_locked(h)) {
 		mutex_unlock(&g_inline_lock);
-		return 0;
+		return -EBUSY;
 	}
-	if (hk_engine_write_by(h, (void *)h->addr, h->saved,
-			       HK_INLINE_PATCH_LEN)) {
+	if (!h->addr) {
+		mutex_unlock(&g_inline_lock);
+		return -EINVAL;
+	}
+	if (h->window != 4 && h->window != HK_INLINE_PATCH_LEN) {
+		mutex_unlock(&g_inline_lock);
+		return -EINVAL;
+	}
+	if (!h->disabled &&
+	    hk_engine_write_by(h, (void *)h->addr, h->saved, h->window)) {
 		mutex_unlock(&g_inline_lock);
 		return -EIO;
 	}
 	h->disabled = true;
+	hk_inline_release_locked(h);
 	mutex_unlock(&g_inline_lock);
-
-	hk_inline_release(h);
 	return 0;
 }
 
 void hk_inline_free(struct hk_inline *h)
 {
+	struct hk_inline_freeing fnode = { .hook = h };
+	struct hk_inline_guard guards[HK_INLINE_GUARD_MAX];
+	void *mem;
+	size_t mem_size;
+	u32 guard_count;
+
 	mutex_lock(&g_inline_lock);
-	if (!h) {
+	if (!h || hk_inline_is_freeing_locked(h)) {
 		mutex_unlock(&g_inline_lock);
 		return;
 	}
-	/* refuse free on live entry so patched kernel text never branches to freed trampoline */
 	if (h->addr && !h->disabled) {
 		mutex_unlock(&g_inline_lock);
 		hk_notice(HK_NOTICE_FREE_BEFORE_DISABLE,
 			  h->name ? h->name : "unnamed hook");
 		return;
 	}
-	hk_bti_guard_restore(h);
-	if (h->mem) {
-		hk_wait_tasks_rcu();
-		hk_exec_free(h->mem, h->mem_size);
-	}
-	h->addr = 0;
-	h->orig = 0;
-	h->mem = NULL;
-	h->mem_size = 0;
-	h->disabled = false;
+	list_add(&fnode.list, &g_inline_freeing);
+	mem = h->mem;
+	mem_size = h->mem_size;
+	guard_count = min_t(u32, h->guard_count, HK_INLINE_GUARD_MAX);
+	memcpy(guards, h->guard, guard_count * sizeof(*guards));
 	mutex_unlock(&g_inline_lock);
 
-	hk_inline_release(h);
+	if (mem)
+		hk_wait_tasks_rcu();
+
+	mutex_lock(&g_inline_lock);
+	list_del(&fnode.list);
+	hk_bti_guard_restore_locked(guards, guard_count);
+	hk_inline_clear_fields(h);
+	hk_inline_release_locked(h);
+	mutex_unlock(&g_inline_lock);
+
+	if (mem)
+		hk_exec_free(mem, mem_size);
+}
+
+static void hk_inline_pending_add_locked(struct hk_inline *h)
+{
+	struct hk_inline_pending *ent;
+
+	list_for_each_entry(ent, &g_inline_pending, list) {
+		if (ent->hook == h)
+			return;
+	}
+	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
+	if (!ent)
+		return;
+	ent->hook = h;
+	list_add(&ent->list, &g_inline_pending);
 }
 
 static void hk_inline_pending_add(struct hk_inline *h)
 {
-	struct hk_inline_pending *ent;
-
 	mutex_lock(&g_inline_lock);
-	list_for_each_entry(ent, &g_inline_pending, list) {
-		if (ent->hook == h) {
-			mutex_unlock(&g_inline_lock);
-			return;
-		}
-	}
-	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
-	if (!ent) {
-		mutex_unlock(&g_inline_lock);
-		return;
-	}
-	ent->hook = h;
-	list_add(&ent->list, &g_inline_pending);
+	hk_inline_pending_add_locked(h);
 	mutex_unlock(&g_inline_lock);
 }
 
@@ -1380,7 +1757,6 @@ int hk_inline_remove(struct hk_inline *h)
 		       h->name ? h->name : "?");
 		return ret;
 	}
-	hk_wait_tasks_rcu();
 	hk_inline_free(h);
 	h->pending = false;
 	hk_inline_pending_del(h);
@@ -1424,8 +1800,22 @@ void hk_inline_exit(void)
 
 	list_for_each_entry_safe(own, own_tmp, &active, list) {
 		list_del(&own->list);
-		if (own->hook)
-			(void)hk_inline_remove(own->hook);
+		if (own->hook && hk_inline_remove(own->hook)) {
+			bool pending = false;
+
+			mutex_lock(&g_inline_lock);
+			list_for_each_entry(ent, &g_inline_pending, list) {
+				if (ent->hook == own->hook) {
+					pending = true;
+					break;
+				}
+			}
+			if (!pending)
+				list_add(&own->list, &g_inline_owned);
+			mutex_unlock(&g_inline_lock);
+			if (!pending)
+				continue;
+		}
 		kfree(own);
 	}
 
@@ -1434,14 +1824,12 @@ void hk_inline_exit(void)
 	mutex_unlock(&g_inline_lock);
 
 	list_for_each_entry_safe(ent, tmp, &work, list) {
-		list_del(&ent->list);
 		if (hk_inline_disable(ent->hook)) {
 			hk_log(HK_LOG_WARN, "inline %s still patched\n",
 			       ent->hook->name ? ent->hook->name : "?");
-			list_add(&ent->list, &work);
 			continue;
 		}
-		hk_wait_tasks_rcu();
+		list_del(&ent->list);
 		hk_inline_free(ent->hook);
 		ent->hook->pending = false;
 		kfree(ent);
@@ -1450,30 +1838,6 @@ void hk_inline_exit(void)
 	mutex_lock(&g_inline_lock);
 	list_splice_tail(&work, &g_inline_pending);
 	mutex_unlock(&g_inline_lock);
-}
-
-/* the same walk as hk_resolve_branch_chain, which reads the target directly.
- * a thunk is a supported hook target, here it is a report */
-static __nocfi int hk_follow_branch(unsigned long addr, unsigned long *out)
-{
-	return hk_resolve_branch_chain(addr, out);
-}
-
-static __nocfi bool hk_is_br(u32 insn)
-{
-	return hk_insn_is_br(insn);
-}
-
-static __nocfi bool hk_is_brk(u32 insn)
-{
-	return (insn & HK_INS_BRK_MASK) == HK_INS_BRK_ANY;
-}
-
-/* hint space, wider than hk_is_hint: bti is outside that mask and the detour
- * this library writes leads with bti jc */
-static __nocfi bool hk_is_pad(u32 insn)
-{
-	return (insn & 0xFFFFF01F) == 0xD503201F;
 }
 
 /* br carries its register in rn, the literal loads and the moves in rd */
@@ -1500,16 +1864,15 @@ static __nocfi enum hk_inline_state hk_stub_state(const u32 *win,
 	u32 rd;
 	int i;
 
-	/* the ftrace preamble, every instrumented entry carries it, and a live
-	 * one is patched to a bl that a detour would sit on top of */
-	if (win[0] == HK_INS_MOV_X9_LR) {
-		*reason = hk_insn_type(win[1]) == HK_INST_BL ?
-			  "ftrace call site at entry" : "ftrace patch site at entry";
-		return HK_INLINE_PATCHSITE;
-	}
 	if (hk_is_pad(win[0])) {
 		s++;
 		left--;
+	}
+	/* ftrace may follow a landing pad */
+	if (s[0] == HK_INS_MOV_X9_LR) {
+		*reason = left >= 2 && hk_insn_type(s[1]) == HK_INST_BL ?
+			  "ftrace call site at entry" : "ftrace patch site at entry";
+		return HK_INLINE_PATCHSITE;
 	}
 	rd = hk_stub_rd(s[0]);
 	if (hk_is_br(s[0])) {
@@ -1526,16 +1889,29 @@ static __nocfi enum hk_inline_state hk_stub_state(const u32 *win,
 		*reason = "direct b at entry";
 		return HK_INLINE_BRANCHED;
 	}
-	if (hk_insn_type(s[0]) == HK_INST_LDR_64 && hk_is_br(s[1]) &&
-	    hk_stub_rn(s[1]) == rd) {
-		*reason = "ldr br stub at entry";
-		return HK_INLINE_HOOKED;
+	if (left >= 2 && hk_insn_type(s[0]) == HK_INST_LDR_64) {
+		if (hk_stub_rn(s[1]) == rd) {
+			if (hk_is_br(s[1])) {
+				*reason = "ldr br stub at entry";
+				return HK_INLINE_HOOKED;
+			}
+			if ((s[1] & HK_INSN_RET_MASK) == HK_INSN_RET_VAL) {
+				*reason = "ldr ret stub at entry";
+				return HK_INLINE_HOOKED;
+			}
+		}
 	}
 	if ((s[0] & HK_INS_MOV_MASK) == HK_INS_MOVZ) {
 		for (i = 1; i < left; i++) {
-			if (hk_is_br(s[i]) && hk_stub_rn(s[i]) == rd) {
-				*reason = "movz br stub at entry";
-				return HK_INLINE_HOOKED;
+			if (hk_stub_rn(s[i]) == rd) {
+				if (hk_is_br(s[i])) {
+					*reason = "movz br stub at entry";
+					return HK_INLINE_HOOKED;
+				}
+				if ((s[i] & HK_INSN_RET_MASK) == HK_INSN_RET_VAL) {
+					*reason = "movz ret stub at entry";
+					return HK_INLINE_HOOKED;
+				}
 			}
 			if ((s[i] & HK_INS_MOV_MASK) != HK_INS_MOVK ||
 			    hk_stub_rd(s[i]) != rd)
@@ -1612,7 +1988,8 @@ __nocfi int hk_inline_analyze(const char *sym, unsigned long addr, bool follow,
 	for (i = 0; i < HK_INLINE_ENTRY_MAX; i++) {
 		if (hk_insn_is_bti(out->insns[i]))
 			out->entry_flags |= HK_ENTRY_F_BTI;
-		if (out->insns[i] == 0xD503233F || out->insns[i] == 0xD503237F)
+		if (out->insns[i] == HK_INS_PACIASP ||
+		    out->insns[i] == HK_INS_PACIBSP)
 			out->entry_flags |= HK_ENTRY_F_PAC;
 	}
 	for (i = 0; i < HK_INLINE_ENTRY_MAX && hk_insn_is_pad(out->insns[i]); i++)
