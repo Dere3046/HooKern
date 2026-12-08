@@ -237,7 +237,7 @@ static inline bool hk_insn_is_frame(u32 insn)
 	    (insn & 0xFFC003FFu) == 0x910003FFu ||
 	    (insn & 0xFFC003FFu) == 0x914003FFu)
 		return true;
-	return insn == 0x910003FDu || insn == 0x910003BFu;
+	return (insn & 0xFFC003FFu) == 0x910003FDu || insn == 0x910003BFu;
 }
 
 /*

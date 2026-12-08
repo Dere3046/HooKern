@@ -132,6 +132,7 @@ int hk_hook_disable(struct hk_hook *h);
 int hk_hook_free(struct hk_hook *h);
 int hk_hook_install(struct hk_hook *h, const struct hk_hook_cfg *cfg);
 int hk_hook_remove(struct hk_hook *h);
+bool hk_hook_enter(struct hk_hook *h);
 void hk_hook_leave(struct hk_hook *h);
 unsigned int hk_hook_pending(void);
 unsigned int hk_hook_inflight(void);
