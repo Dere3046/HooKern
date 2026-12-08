@@ -44,6 +44,9 @@ static const struct hk_cfi_builtin g_cfi_builtins[] = {
 	{ HK_CFI_F_REPORT_FAIL, "report_cfi_failure", true },
 };
 
+static_assert(ARRAY_SIZE(g_cfi_builtins) <= HK_CFI_MAX_SYMS,
+	      "cfi builtins exceed table");
+
 static DEFINE_MUTEX(g_cfi_lock);
 static struct hk_cfi_saved g_cfi_saved[HK_CFI_MAX_SYMS];
 static u32 g_cfi_saved_count;
@@ -88,6 +91,7 @@ static int hk_cfi_patch_target(const char *what, unsigned long fn, bool mov_ret,
 	u32 cur[2];
 	size_t len = mov_ret ? 8 : 4;
 	struct hk_cfi_saved *slot;
+	bool is_new = false;
 	int ret;
 
 	if (!fn || !hk_insn_addr_ok(fn))
@@ -105,6 +109,7 @@ static int hk_cfi_patch_target(const char *what, unsigned long fn, bool mov_ret,
 		if (g_cfi_saved_count >= HK_CFI_MAX_SYMS)
 			return -ENOSPC;
 		slot = &g_cfi_saved[g_cfi_saved_count++];
+		is_new = true;
 	}
 	if (!slot->active) {
 		slot->name = what;
@@ -123,6 +128,10 @@ static int hk_cfi_patch_target(const char *what, unsigned long fn, bool mov_ret,
 
 	ret = hk_cfi_write_buf((void *)fn, patch, len, w);
 	if (ret) {
+		if (is_new) {
+			g_cfi_saved_count--;
+			memset(slot, 0, sizeof(*slot));
+		}
 		hk_log(HK_LOG_WARN, "cfi patch %s failed %d\n",
 		       what ? what : "addr", ret);
 		return ret;

@@ -109,7 +109,7 @@ unsigned long hk_unwrap_trampoline_depth(unsigned long addr, unsigned int max_ho
 			if (copy_from_kernel_nofault(&insn1, (const void *)(pc + 4), sizeof(insn1)) == 0) {
 				if (insn1 == HK_INSN_BR_X16) {
 					lit_addr = (unsigned long)((s64)pc + hk_insn_decode_imm19(insn0));
-					if ((lit_addr & 7) == 0 && hk_addr_valid(lit_addr)) {
+					if ((lit_addr & 3) == 0 && hk_addr_valid(lit_addr)) {
 						lit_val = 0;
 						if (copy_from_kernel_nofault(&lit_val, (const void *)lit_addr, sizeof(lit_val)) == 0) {
 							if (lit_val && lit_val != addr &&
@@ -161,6 +161,7 @@ int hk_probe_call_site(struct hk_call_site *site)
 	unsigned long cur_addr;
 	unsigned long target;
 	unsigned long max_forward_pc;
+	unsigned long scan_end;
 	unsigned long fwd;
 	unsigned long next;
 	unsigned long unwrapped_callee;
@@ -238,7 +239,9 @@ int hk_probe_call_site(struct hk_call_site *site)
 
 	if (!site->caller_size && !site->caller_end) {
 		unwrapped_caller = hk_unwrap_trampoline_depth(site->caller_addr, effective_hops);
-		if (hk_match_target(unwrapped_caller, site->callee_addr, unwrapped_callee, effective_hops)) {
+		if (unwrapped_caller != site->caller_addr &&
+		    hk_match_target(unwrapped_caller, site->callee_addr,
+				    unwrapped_callee, effective_hops)) {
 			first_insn = 0;
 			site->b_count = 1;
 			site->offsets[0] = 0;
@@ -296,6 +299,11 @@ int hk_probe_call_site(struct hk_call_site *site)
 		}
 	}
 
+	if (limit > (ULONG_MAX - site->caller_addr) / 4) {
+		site->state = HK_CALL_STATE_ERROR;
+		return -EOVERFLOW;
+	}
+	scan_end = site->caller_addr + (limit * 4);
 	ret_seen = false;
 	max_forward_pc = site->caller_addr;
 
@@ -327,7 +335,8 @@ int hk_probe_call_site(struct hk_call_site *site)
 		}
 
 		fwd = decode_forward_branch(insn, cur_addr);
-		if (fwd > max_forward_pc && hk_addr_valid(fwd)) {
+		if (fwd > max_forward_pc && fwd < scan_end &&
+		    hk_addr_valid(fwd)) {
 			max_forward_pc = fwd;
 		}
 

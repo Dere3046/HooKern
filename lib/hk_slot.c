@@ -19,6 +19,8 @@ struct hk_slot_entry {
 	void **slot;
 	void *orig;
 	bool unhooking;
+	bool installing;
+	unsigned int exit_gen;
 	bool has_writer;
 	struct hk_write writer;
 };
@@ -26,6 +28,7 @@ struct hk_slot_entry {
 static LIST_HEAD(g_slots);
 static LIST_HEAD(g_slot_broken);
 static DEFINE_SPINLOCK(g_slot_lock);
+static unsigned int g_slot_exit_gen;
 static bool g_slot_exit_reg;
 
 static struct hk_exit_ops g_slot_exit_ops = {
@@ -77,11 +80,13 @@ int hk_slot_hook(void **slot, void *repl, void **orig_out,
 
 	spin_lock_irqsave(&g_slot_lock, flags);
 	list_for_each_entry(ent, &g_slots, list) {
+		bool busy = ent->unhooking || ent->installing;
+
 		if (ent->slot != slot)
 			continue;
 		spin_unlock_irqrestore(&g_slot_lock, flags);
 		kfree(new);
-		return ent->unhooking ? -EBUSY : -EEXIST;
+		return busy ? -EBUSY : -EEXIST;
 	}
 	list_for_each_entry(ent, &g_slot_broken, list) {
 		if (ent->slot != slot)
@@ -98,6 +103,7 @@ int hk_slot_hook(void **slot, void *repl, void **orig_out,
 	new->slot = slot;
 	new->orig = orig;
 	new->unhooking = false;
+	new->installing = true;
 	if (w) {
 		new->has_writer = true;
 		new->writer = *w;
@@ -133,6 +139,10 @@ int hk_slot_hook(void **slot, void *repl, void **orig_out,
 		return ret;
 	}
 
+	spin_lock_irqsave(&g_slot_lock, flags);
+	new->installing = false;
+	spin_unlock_irqrestore(&g_slot_lock, flags);
+
 	hk_log(HK_LOG_INFO, "slot hook %px -> %ps\n", slot, repl);
 	return 0;
 }
@@ -154,7 +164,7 @@ int hk_slot_remove(void **slot, const struct hk_write *w)
 	list_for_each_entry(ent, &g_slots, list) {
 		if (ent->slot != slot)
 			continue;
-		if (ent->unhooking) {
+		if (ent->unhooking || ent->installing) {
 			spin_unlock_irqrestore(&g_slot_lock, flags);
 			return -EBUSY;
 		}
@@ -166,7 +176,7 @@ int hk_slot_remove(void **slot, const struct hk_write *w)
 		list_for_each_entry(ent, &g_slot_broken, list) {
 			if (ent->slot != slot)
 				continue;
-			if (ent->unhooking) {
+			if (ent->unhooking || ent->installing) {
 				spin_unlock_irqrestore(&g_slot_lock, flags);
 				return -EBUSY;
 			}
@@ -255,36 +265,70 @@ int hk_slot_remove_batch(struct hk_slot_item *items, size_t count,
 void hk_slot_exit(void)
 {
 	struct hk_slot_entry *ent;
-	struct hk_slot_entry *tmp;
-	LIST_HEAD(work);
+	struct hk_slot_entry *found;
+	const struct hk_write *writer;
 	unsigned long flags;
+	unsigned int gen;
+	bool from_broken;
+	void *now;
+	int ret;
 
 	spin_lock_irqsave(&g_slot_lock, flags);
-	list_splice_init(&g_slots, &work);
-	list_splice_init(&g_slot_broken, &work);
+	if (!++g_slot_exit_gen)
+		g_slot_exit_gen = 1;
+	gen = g_slot_exit_gen;
 	spin_unlock_irqrestore(&g_slot_lock, flags);
 
-	list_for_each_entry_safe(ent, tmp, &work, list) {
-		const struct hk_write *writer =
-			ent->has_writer ? &ent->writer : NULL;
-		void *now;
-		int ret;
-
-		list_del(&ent->list);
-		ret = hk_patch_write_by(ent->slot, (unsigned long)ent->orig,
-					writer);
-		if (!ret && (copy_from_kernel_nofault(&now, ent->slot,
-						      sizeof(now)) ||
-			     now != ent->orig))
-			ret = -EIO;
-		if (ret) {
-			hk_log(HK_LOG_WARN, "slot restore %px failed %d\n",
-			       ent->slot, ret);
-			spin_lock_irqsave(&g_slot_lock, flags);
-			list_add(&ent->list, &g_slot_broken);
-			spin_unlock_irqrestore(&g_slot_lock, flags);
-			continue;
+	for (;;) {
+		found = NULL;
+		from_broken = false;
+		spin_lock_irqsave(&g_slot_lock, flags);
+		list_for_each_entry(ent, &g_slots, list) {
+			if (ent->installing || ent->unhooking ||
+			    ent->exit_gen == gen)
+				continue;
+			found = ent;
+			break;
 		}
-		kfree(ent);
+		if (!found) {
+			list_for_each_entry(ent, &g_slot_broken, list) {
+				if (ent->installing || ent->unhooking ||
+				    ent->exit_gen == gen)
+					continue;
+				found = ent;
+				from_broken = true;
+				break;
+			}
+		}
+		if (found) {
+			found->unhooking = true;
+			found->exit_gen = gen;
+		}
+		spin_unlock_irqrestore(&g_slot_lock, flags);
+		if (!found)
+			break;
+
+		writer = found->has_writer ? &found->writer : NULL;
+		ret = hk_patch_write_by(found->slot, (unsigned long)found->orig,
+					writer);
+		if (!ret && (copy_from_kernel_nofault(&now, found->slot,
+						      sizeof(now)) ||
+			     now != found->orig))
+			ret = -EIO;
+		if (ret)
+			hk_log(HK_LOG_WARN, "slot restore %p failed %d\n",
+			       found->slot, ret);
+
+		spin_lock_irqsave(&g_slot_lock, flags);
+		if (ret) {
+			found->unhooking = false;
+			if (!from_broken)
+				list_move(&found->list, &g_slot_broken);
+		} else {
+			list_del(&found->list);
+		}
+		spin_unlock_irqrestore(&g_slot_lock, flags);
+		if (!ret)
+			kfree(found);
 	}
 }

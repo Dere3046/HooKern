@@ -11,6 +11,7 @@
 #include "hk.h"
 #include "hk_inspect.h"
 
+#ifdef HK_NO_INLINE
 static void hk_inspect_entry_fallback(unsigned long addr,
 				      struct hk_inspect_info *tmp)
 {
@@ -41,6 +42,7 @@ static void hk_inspect_entry_fallback(unsigned long addr,
 	for (i = 0; i < tmp->insn_count && hk_insn_is_pad(tmp->insns[i]); i++)
 		tmp->pad_count++;
 }
+#endif
 
 static void hk_inspect_inline_part(const char *sym, unsigned long addr,
 				   u32 flags, u32 ask,
