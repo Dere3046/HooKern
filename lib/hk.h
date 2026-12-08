@@ -108,6 +108,7 @@ unsigned long hk_resolve_next(unsigned long addr);
 void hk_log(enum hk_log_level level, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 void *hk_exec_alloc(size_t size);
+void *hk_exec_alloc_near(size_t size, unsigned long target);
 void hk_exec_free(void *mem, size_t size);
 
 struct hk_exit_ops {

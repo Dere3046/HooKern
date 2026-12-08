@@ -130,6 +130,7 @@ bool hk_va_maps_by(unsigned long va, unsigned long pa,
 		   unsigned long (*to_pa)(unsigned long va));
 
 void hk_flush_icache(unsigned long addr);
+void hk_flush_icache_range(unsigned long start, unsigned long end);
 void hk_flush_dcache(unsigned long addr, size_t len);
 
 /*
