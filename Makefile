@@ -1,3 +1,7 @@
+MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+KR_DIR := $(if $(src),$(src),$(MDIR))/deps/KallRecon
+-include $(KR_DIR)/deps.mk
+
 obj-m := lkmhook.o
 
 lkmhook-y := src/main.o lib/hk.o lib/hk_ksym.o lib/hk_patch.o lib/hk_flush.o \
@@ -5,11 +9,7 @@ lkmhook-y := src/main.o lib/hk.o lib/hk_ksym.o lib/hk_patch.o lib/hk_flush.o \
 	lib/hk_kprobe.o lib/hk_redir.o lib/hk_kretprobe.o lib/hk_inspect.o \
 	lib/hk_hook.o lib/hk_sighook.o lib/hk_signal.o lib/hk_cfi.o \
 	lib/hk_binder.o lib/hk_xref.o \
-	deps/KallRecon/lib/core.o deps/KallRecon/lib/access.o \
-	deps/KallRecon/lib/discover.o deps/KallRecon/lib/symbol.o \
-	deps/KallRecon/lib/slide.o deps/KallRecon/lib/fastboot.o \
-	deps/KallRecon/lib/hint.o deps/KallRecon/lib/variant.o \
-	deps/KallRecon/lib/anchor.o
+	$(addprefix deps/KallRecon/,$(DEPS_LIB_OBJS))
 
 ifeq ($(HK_LSM),1)
 lkmhook-y += lib/hk_lsm.o
@@ -18,6 +18,10 @@ endif
 
 ifeq ($(HK_NO_COMPAT),1)
 ccflags-y += -DHK_NO_COMPAT
+endif
+
+ifdef KALLRECON_RAANA
+ccflags-y += -DKALLRECON_RAANA
 endif
 
 ccflags-y += -std=gnu11
@@ -30,7 +34,6 @@ ccflags-y += -I$(src)/deps/KallRecon/lib
 ccflags-y += $(HK_CFLAGS)
 
 KDIR := $(KDIR)
-MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 ODIR := $(MDIR)/out/$(VER)
 
 $(info -- KDIR: $(KDIR))
