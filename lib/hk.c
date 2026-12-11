@@ -54,8 +54,9 @@ __nocfi noinline unsigned long hk_resolve(const char *name)
 	unsigned long addr;
 
 	if (!name || !g_cfg.resolve ||
-	    (READ_ONCE(g_exiting) && !READ_ONCE(g_teardown)))
+	    (READ_ONCE(g_exiting) && !READ_ONCE(g_teardown))) {
 		return 0;
+	}
 	addr = g_cfg.resolve(name);
 	return addr && hk_addr_valid(addr) ? addr : 0;
 }
@@ -149,11 +150,13 @@ __nocfi noinline void *hk_exec_alloc_near(size_t size, unsigned long target)
 		fn = (hk_vmalloc_node_range_fn)
 			hk_resolve("__vmalloc_node_range_noprof");
 #endif
-		if (!fn)
+		if (!fn) {
 			fn = (hk_vmalloc_node_range_fn)
 				hk_resolve("__vmalloc_node_range");
-		if (!fn)
+		}
+		if (!fn) {
 			return NULL;
+		}
 		WRITE_ONCE(g_vmalloc_node_range, fn);
 	}
 
@@ -163,22 +166,26 @@ __nocfi noinline void *hk_exec_alloc_near(size_t size, unsigned long target)
 #ifdef MODULES_VADDR
 		vm_lo = min_t(unsigned long, MODULES_VADDR, VMALLOC_START);
 #endif
-		lo = target > 0x07f00000UL ? target - 0x07f00000UL : 0;
-		hi = target > ULONG_MAX - 0x07f00000UL ?
-			ULONG_MAX : target + 0x07f00000UL;
+		lo = target > HK_NEAR_ALLOC_RANGE ?
+			target - HK_NEAR_ALLOC_RANGE : 0;
+		hi = target > ULONG_MAX - HK_NEAR_ALLOC_RANGE ?
+			ULONG_MAX : target + HK_NEAR_ALLOC_RANGE;
 		lo = max(lo, vm_lo);
 		hi = min_t(unsigned long, hi, VMALLOC_END) & PAGE_MASK;
-		if (lo <= hi && hi - lo >= PAGE_SIZE)
+		if (lo <= hi && hi - lo >= PAGE_SIZE) {
 			lo = PAGE_ALIGN(lo);
-		else
+		} else {
 			lo = hi;
-		if (aligned_size >= size && hi > lo && aligned_size <= hi - lo) {
+		}
+		if (aligned_size >= size && hi > lo &&
+		    aligned_size <= hi - lo) {
 			mem = fn(size, PAGE_SIZE, lo, hi,
 				 GFP_KERNEL | __GFP_NOWARN, PAGE_KERNEL_EXEC,
 				 VM_FLUSH_RESET_PERMS, NUMA_NO_NODE,
 				 __builtin_return_address(0));
-			if (mem)
+			if (mem) {
 				return mem;
+			}
 		}
 	}
 
@@ -499,7 +506,7 @@ static __nocfi noinline void hk_run_exit_ops(void)
 	struct list_head *cursor;
 	struct list_head *pos;
 	unsigned long flags;
-	void (*fns_stack[32])(void);
+	void (*fns_stack[HK_EXIT_BATCH_MAX])(void);
 	void (**fns)(void) = fns_stack;
 	size_t total = 0;
 	size_t actual = 0;
@@ -509,41 +516,48 @@ static __nocfi noinline void hk_run_exit_ops(void)
 
 	spin_lock_irqsave(&g_exit_lock, flags);
 	list_for_each_entry(ops, &g_exit_ops, list) {
-		if (ops->exit)
+		if (ops->exit) {
 			total++;
+		}
 	}
 	spin_unlock_irqrestore(&g_exit_lock, flags);
 
 	if (total > ARRAY_SIZE(fns_stack)) {
 		fns = kmalloc_array(total, sizeof(*fns), GFP_KERNEL);
-		if (fns)
+		if (fns) {
 			allocated = true;
+		}
 	}
 	if (allocated || total <= ARRAY_SIZE(fns_stack)) {
 		spin_lock_irqsave(&g_exit_lock, flags);
 		list_for_each_entry(ops, &g_exit_ops, list) {
-			if (ops->exit)
+			if (ops->exit) {
 				actual++;
+			}
 		}
 		if (actual <= (allocated ? total : ARRAY_SIZE(fns_stack))) {
 			count = 0;
 			list_for_each_entry_reverse(ops, &g_exit_ops, list) {
-				if (ops->exit)
+				if (ops->exit) {
 					fns[count++] = ops->exit;
+				}
 			}
 			spin_unlock_irqrestore(&g_exit_lock, flags);
-			for (i = 0; i < count; i++)
+			for (i = 0; i < count; i++) {
 				fns[i]();
-			if (allocated)
+			}
+			if (allocated) {
 				kfree(fns);
+			}
 			return;
 		}
 		spin_unlock_irqrestore(&g_exit_lock, flags);
 	}
-	if (allocated)
+	if (allocated) {
 		kfree(fns);
+	}
 
-	/* Allocation failure or growth: drain callbacks in reverse batches. */
+	/* drain callbacks in reverse batches */
 	spin_lock_irqsave(&g_exit_lock, flags);
 	cursor = g_exit_ops.prev;
 	spin_unlock_irqrestore(&g_exit_lock, flags);
@@ -554,12 +568,14 @@ static __nocfi noinline void hk_run_exit_ops(void)
 			pos = cursor;
 			cursor = cursor->prev;
 			ops = list_entry(pos, struct hk_exit_ops, list);
-			if (ops->exit)
+			if (ops->exit) {
 				fns_stack[count++] = ops->exit;
+			}
 		}
 		spin_unlock_irqrestore(&g_exit_lock, flags);
-		for (i = 0; i < count; i++)
+		for (i = 0; i < count; i++) {
 			fns_stack[i]();
+		}
 	}
 }
 
@@ -567,7 +583,7 @@ static __nocfi noinline unsigned int hk_sum_exit_pending(void)
 {
 	struct hk_exit_ops *ops;
 	unsigned long flags;
-	unsigned int (*fns[32])(void);
+	unsigned int (*fns[HK_EXIT_BATCH_MAX])(void);
 	unsigned int count;
 	unsigned int total = 0;
 	unsigned int i;
@@ -579,21 +595,27 @@ static __nocfi noinline unsigned int hk_sum_exit_pending(void)
 		count = 0;
 		spin_lock_irqsave(&g_exit_lock, flags);
 		list_for_each_entry(ops, &g_exit_ops, list) {
-			if (!ops->pending)
+			if (!ops->pending) {
 				continue;
-			if (seen++ < skip)
+			}
+			if (seen++ < skip) {
 				continue;
+			}
 			fns[count++] = ops->pending;
-			if (count == ARRAY_SIZE(fns))
+			if (count == ARRAY_SIZE(fns)) {
 				break;
+			}
 		}
 		spin_unlock_irqrestore(&g_exit_lock, flags);
-		if (!count)
+		if (!count) {
 			break;
-		for (i = 0; i < count; i++)
+		}
+		for (i = 0; i < count; i++) {
 			total += fns[i]();
-		if (count < ARRAY_SIZE(fns))
+		}
+		if (count < ARRAY_SIZE(fns)) {
 			break;
+		}
 		skip += count;
 	}
 	return total;

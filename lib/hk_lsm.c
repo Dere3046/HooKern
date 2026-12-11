@@ -104,8 +104,9 @@ static __nocfi noinline int hk_lsm_member_info(const char *type,
 	if (ret)
 		return ret;
 	*off = bit_off / 8;
-	if (sz)
+	if (sz) {
 		*sz = bit_sz / 8;
+	}
 	return 0;
 }
 
@@ -148,8 +149,9 @@ static size_t hk_lsm_slots_per_hook(const char *head_name, size_t scall_size,
 
 	if (scall_size &&
 	    !hk_lsm_member_info("lsm_static_calls_table", head_name, &tmp_off,
-				&member_sz) && member_sz >= scall_size)
+				&member_sz) && member_sz >= scall_size) {
 		return member_sz / scall_size;
+	}
 #ifdef MAX_LSM_COUNT
 	fallback = MAX_LSM_COUNT;
 #endif
@@ -273,8 +275,9 @@ static int hk_lsm_update_scall(void *scall,
 	    copy_from_kernel_nofault(&key, (char *)scall + key_off,
 				     sizeof(key)) || !key ||
 	    copy_from_kernel_nofault(&tramp, (char *)scall + tramp_off,
-				     sizeof(tramp)) || !tramp)
+				     sizeof(tramp)) || !tramp) {
 		return -EFAULT;
+	}
 	__static_call_update((struct static_call_key *)key, tramp, value);
 	smp_wmb();
 	return 0;
@@ -285,8 +288,9 @@ static int hk_lsm_scall_active(void *scall, size_t active_off,
 {
 	if (!scall ||
 	    copy_from_kernel_nofault(active, (char *)scall + active_off,
-				     sizeof(*active)) || !*active)
+				     sizeof(*active)) || !*active) {
 		return -EFAULT;
+	}
 	return 0;
 }
 
@@ -761,10 +765,12 @@ static int hk_lsm_insert_locked(struct hk_lsm_hook *hook)
 			ret = -EFAULT;
 			goto out_unlock;
 		}
-		if (hl)
+		if (hl) {
 			continue;
-		if (hk_lsm_scall_taken(candidate))
+		}
+		if (hk_lsm_scall_taken(candidate)) {
 			continue;
+		}
 		scall = candidate;
 		break;
 	}
@@ -773,8 +779,9 @@ static int hk_lsm_insert_locked(struct hk_lsm_hook *hook)
 		goto out_unlock;
 	}
 	ret = hk_lsm_scall_active(scall, scall_active_off, &active);
-	if (ret)
+	if (ret) {
 		goto out_unlock;
+	}
 
 	entry = kzalloc(entry_size, GFP_KERNEL);
 	if (!entry) {
@@ -833,11 +840,13 @@ static int hk_lsm_remove_inserted(struct hk_lsm_hook *hook)
 
 	ret = hk_lsm_scall_offsets(&scall_key_off, &scall_tramp_off,
 				   &scall_active_off);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 	ret = hk_lsm_scall_active(hook->scall, scall_active_off, &active);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 	static_branch_disable(active);
 	/* wait for calls that entered before the branch was disabled */
 	hk_wait_tasks_rcu();
@@ -870,28 +879,34 @@ static int hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 	struct static_key_false *active = NULL;
 	int ret;
 
-	if (!hook)
+	if (!hook) {
 		return -EINVAL;
-	if (hook->inserted)
+	}
+	if (hook->inserted) {
 		return hk_lsm_remove_inserted(hook);
+	}
 
 	hook_off = hook->hook_offset;
 	hk_lsm_off("security_hook_list", "hook", &hook_off);
-	if (!hook_off)
+	if (!hook_off) {
 		hook_off = offsetof(struct security_hook_list, hook);
+	}
 
-	if (!hook->entry)
+	if (!hook->entry) {
 		return -ENOENT;
+	}
 	if (hook->scall) {
 		ret = hk_lsm_scall_offsets(&scall_key_off, &scall_tramp_off,
 					   &scall_active_off);
-		if (ret)
+		if (ret) {
 			return ret;
+		}
 		if (!hook->original) {
 			ret = hk_lsm_scall_active(hook->scall, scall_active_off,
 						  &active);
-			if (ret)
+			if (ret) {
 				return ret;
+			}
 		}
 	}
 	is_ours = hook->entry == (struct security_hook_list *)&hook->ours;
@@ -938,8 +953,9 @@ static int hk_lsm_unhook_locked(struct hk_lsm_hook *hook)
 					  scall_tramp_off, hook->original);
 		if (ret) {
 			hk_lsm_patch_slot(hook, slot, hook->replacement);
-			if (active)
+			if (active) {
 				static_branch_enable(active);
+			}
 			return ret;
 		}
 	}
@@ -961,14 +977,17 @@ int hk_lsm_install(struct hk_lsm_hook *hook, const struct hk_lsm_cfg *cfg)
 	struct hk_lsm_cfg in;
 	int ret;
 
-	if (!hook || !cfg)
+	if (!hook || !cfg) {
 		return -EINVAL;
+	}
 	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 	if (!in.head_name || !in.replacement ||
-	    (!in.insert && !in.target_name && !in.target_addr))
+	    (!in.insert && !in.target_name && !in.target_addr)) {
 		return -EINVAL;
+	}
 	mutex_lock(&hk_lsm_lock);
 	if (hk_lsm_hook_tracked_locked(hook)) {
 		mutex_unlock(&hk_lsm_lock);
@@ -984,10 +1003,11 @@ int hk_lsm_install(struct hk_lsm_hook *hook, const struct hk_lsm_cfg *cfg)
 		hook->has_writer = true;
 		hook->writer = *in.write;
 	}
-	if (in.insert)
+	if (in.insert) {
 		ret = hk_lsm_insert_locked(hook);
-	else
+	} else {
 		ret = hk_lsm_hook_locked(hook);
+	}
 	mutex_unlock(&hk_lsm_lock);
 	return ret;
 }

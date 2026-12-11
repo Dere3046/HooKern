@@ -68,8 +68,9 @@ static __nocfi noinline int call_register_kprobe(struct kprobe *p)
 		fn = (register_kprobe_fn)hk_resolve("register_kprobe");
 		WRITE_ONCE(g_register_kprobe, fn);
 	}
-	if (!fn)
+	if (!fn) {
 		return -ENODATA;
+	}
 	return fn(p);
 }
 
@@ -82,8 +83,9 @@ static __nocfi noinline int call_unregister_kprobe(struct kprobe *p)
 		fn = (unregister_kprobe_fn)hk_resolve("unregister_kprobe");
 		WRITE_ONCE(g_unregister_kprobe, fn);
 	}
-	if (!fn)
+	if (!fn) {
 		return -ENODATA;
+	}
 	fn(p);
 	return 0;
 }
@@ -109,8 +111,9 @@ static __nocfi noinline bool call_core_text(unsigned long addr)
 		fn = (core_text_fn)hk_resolve("core_kernel_text");
 		WRITE_ONCE(g_core_text, fn);
 	}
-	if (!fn)
+	if (!fn) {
 		return hk_addr_valid(addr);
+	}
 	return fn(addr);
 }
 
@@ -263,7 +266,7 @@ static void hk_kprobe_fail(const char *label, int ret,
 static void hk_kprobe_fail_route(const struct hk_kprobe *h, int ret)
 {
 	struct hk_kprobe_report rep;
-	char label[48];
+	char label[HK_PROBE_LABEL_LEN];
 
 	hk_kprobe_label(h, label, sizeof(label));
 	memset(&rep, 0, sizeof(rep));
@@ -280,10 +283,11 @@ static void hk_kprobe_fail_route(const struct hk_kprobe *h, int ret)
 
 static int hk_kprobe_drop(struct hk_kprobe *h)
 {
-	char label[48];
+	char label[HK_PROBE_LABEL_LEN];
 
-	if (!call_unregister_kprobe(&h->kp))
+	if (!call_unregister_kprobe(&h->kp)) {
 		return 0;
+	}
 
 	hk_kprobe_label(h, label, sizeof(label));
 	hk_log(HK_LOG_WARN,
@@ -327,16 +331,17 @@ static int hk_kprobe_install_one(struct hk_kprobe *h, const char *sym,
 	struct hk_kprobe_node *ent;
 	unsigned long requested = addr;
 	unsigned long flags;
-	char label[48];
+	char label[HK_PROBE_LABEL_LEN];
 	bool busy;
 	int ret;
 
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node) {
-		if (sym)
+		if (sym) {
 			strscpy(label, sym, sizeof(label));
-		else
+		} else {
 			snprintf(label, sizeof(label), "0x%lx", addr);
+		}
 		hk_log(HK_LOG_WARN,
 		       "kprobe %s failed -ENOMEM, no tracking node\n", label);
 		return -ENOMEM;
@@ -344,8 +349,9 @@ static int hk_kprobe_install_one(struct hk_kprobe *h, const char *sym,
 
 	spin_lock_irqsave(&g_kprobe_lock, flags);
 	list_for_each_entry(ent, &g_kprobes, list) {
-		if (ent->hook != h)
+		if (ent->hook != h) {
 			continue;
+		}
 		busy = ent->installing || ent->removing;
 		spin_unlock_irqrestore(&g_kprobe_lock, flags);
 		kfree(node);
@@ -363,8 +369,9 @@ static int hk_kprobe_install_one(struct hk_kprobe *h, const char *sym,
 	h->kp.pre_handler = pre;
 
 	ret = hk_kprobe_adjust_route(h, sym, &requested);
-	if (ret)
+	if (ret) {
 		goto err;
+	}
 	ret = call_register_kprobe(&h->kp);
 	if (ret) {
 		hk_kprobe_fail_route(h, ret);
@@ -390,16 +397,18 @@ err:
 int hk_kprobe_install(struct hk_kprobe *h, const char *sym,
 		      kprobe_pre_handler_t pre)
 {
-	if (!h || !sym || !pre)
+	if (!h || !sym || !pre) {
 		return -EINVAL;
+	}
 	return hk_kprobe_install_one(h, sym, 0, pre);
 }
 
 int hk_kprobe_install_at(struct hk_kprobe *h, unsigned long addr,
 			 kprobe_pre_handler_t pre)
 {
-	if (!h || !addr || !pre || !hk_insn_addr_ok(addr))
+	if (!h || !addr || !pre || !hk_insn_addr_ok(addr)) {
 		return -EINVAL;
+	}
 	return hk_kprobe_install_one(h, NULL, addr, pre);
 }
 
@@ -481,8 +490,9 @@ int hk_kprobe_clear_blacklist(void)
 	list_for_each_entry(ent, head, list) {
 		if (!ent->start_addr || !ent->end_addr)
 			continue;
-		if (i >= count)
+		if (i >= count) {
 			break;
+		}
 		g_blacklist_saved[i].entry = ent;
 		g_blacklist_saved[i].start_addr = ent->start_addr;
 		g_blacklist_saved[i].end_addr = ent->end_addr;
@@ -535,8 +545,9 @@ void hk_kprobe_exit(void)
 	int ret;
 
 	spin_lock_irqsave(&g_kprobe_lock, flags);
-	if (!++g_kprobe_exit_gen)
+	if (!++g_kprobe_exit_gen) {
 		g_kprobe_exit_gen = 1;
+	}
 	gen = g_kprobe_exit_gen;
 	spin_unlock_irqrestore(&g_kprobe_lock, flags);
 
@@ -545,26 +556,30 @@ void hk_kprobe_exit(void)
 		spin_lock_irqsave(&g_kprobe_lock, flags);
 		list_for_each_entry(node, &g_kprobes, list) {
 			if (node->installing || node->removing ||
-			    node->exit_gen == gen)
+			    node->exit_gen == gen) {
 				continue;
+			}
 			node->removing = true;
 			node->exit_gen = gen;
 			found = node;
 			break;
 		}
 		spin_unlock_irqrestore(&g_kprobe_lock, flags);
-		if (!found)
+		if (!found) {
 			break;
+		}
 
 		ret = hk_kprobe_drop(found->hook);
 		spin_lock_irqsave(&g_kprobe_lock, flags);
-		if (ret)
+		if (ret) {
 			found->removing = false;
-		else
+		} else {
 			list_del(&found->list);
+		}
 		spin_unlock_irqrestore(&g_kprobe_lock, flags);
-		if (!ret)
+		if (!ret) {
 			kfree(found);
+		}
 	}
 
 	hk_kprobe_restore_blacklist();

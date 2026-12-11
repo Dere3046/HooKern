@@ -82,15 +82,17 @@ static void hk_binder_enter(struct hk_binder *b)
 
 static void hk_binder_leave(struct hk_binder *b)
 {
-	if (atomic_dec_and_test(&b->active))
+	if (atomic_dec_and_test(&b->active)) {
 		wake_up_all(&b->idle_wq);
+	}
 }
 
 static void hk_binder_wait_idle(struct hk_binder *b)
 {
-	while (atomic_read(&b->active) > 0)
+	while (atomic_read(&b->active) > 0) {
 		wait_event_timeout(b->idle_wq, atomic_read(&b->active) == 0,
-				   msecs_to_jiffies(1000));
+				   msecs_to_jiffies(HK_BINDER_IDLE_TIMEOUT_MS));
+	}
 }
 
 #ifndef HK_NO_CFI
@@ -98,12 +100,14 @@ static int hk_binder_restore_cfi(struct hk_binder *b)
 {
 	int ret;
 
-	if (!b->cfi_patched)
+	if (!b->cfi_patched) {
 		return 0;
+	}
 	if (g_binder_cfi_refs == 1) {
 		ret = hk_cfi_restore();
-		if (ret)
+		if (ret) {
 			return ret;
+		}
 	}
 	g_binder_cfi_refs--;
 	b->cfi_patched = false;
@@ -111,18 +115,22 @@ static int hk_binder_restore_cfi(struct hk_binder *b)
 }
 #endif
 
+typedef long (*hk_copy_user_nofault_fn)(void *dst, const void __user *src,
+					size_t size);
+
 static __nocfi noinline long hk_copy_from_user_nofault(void *dst,
 						       const void __user *src,
 						       size_t size)
 {
-	typedef long (*copy_fn_t)(void *dst, const void __user *src, size_t size);
-	static copy_fn_t cached;
-	copy_fn_t fn = READ_ONCE(cached);
+	static hk_copy_user_nofault_fn cached;
+	hk_copy_user_nofault_fn fn = READ_ONCE(cached);
 
 	if (!fn) {
-		fn = (copy_fn_t)hk_resolve("copy_from_user_nofault");
-		if (!fn)
+		fn = (hk_copy_user_nofault_fn)
+			hk_resolve("copy_from_user_nofault");
+		if (!fn) {
 			return -EOPNOTSUPP;
+		}
 		WRITE_ONCE(cached, fn);
 	}
 	return fn(dst, src, size);
@@ -342,24 +350,30 @@ static int hk_binder_install_locked(struct hk_binder *b,
 	copy_pre = hk_binder_copy_pre;
 	tx_pre = hk_binder_tx_pre;
 #endif
-	if (!b || !cfg)
+	if (!b || !cfg) {
 		return -EINVAL;
-	if (b->inited)
+	}
+	if (b->inited) {
 		return -EALREADY;
+	}
 
 	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
-	if (ret)
+	if (ret) {
 		return ret;
-	if (!in.cb)
+	}
+	if (!in.cb) {
 		return -EINVAL;
+	}
 
 	if (in.layout) {
 		ret = hk_struct_in(&lay, sizeof(lay), in.layout,
 				   in.layout->size, sizeof(u32));
-		if (ret)
+		if (ret) {
 			return ret;
-		if (lay.use_uapi_default)
+		}
+		if (lay.use_uapi_default) {
 			hk_binder_uapi_layout(&lay);
+		}
 	} else {
 		hk_binder_uapi_layout(&lay);
 	}
@@ -380,8 +394,9 @@ static int hk_binder_install_locked(struct hk_binder *b,
 		ccfg.patched_out = &patched;
 		ret = hk_cfi_patch(&ccfg);
 		if (ret) {
-			if (patched && !g_binder_cfi_refs)
+			if (patched && !g_binder_cfi_refs) {
 				(void)hk_cfi_restore();
+			}
 			return ret;
 		}
 		b->cfi_patched = true;
@@ -400,15 +415,17 @@ static int hk_binder_install_locked(struct hk_binder *b,
 				    in.ioctl_addr ? NULL : ioctl_sym,
 				    in.ioctl_addr, hk_binder_ioctl_decide,
 				    ioctl_pre, &in);
-	if (ret)
+	if (ret) {
 		goto err_ioctl;
+	}
 
 	ret = hk_binder_install_one(b, &b->copy_hook,
 				    in.copy_addr ? NULL : copy_sym,
 				    in.copy_addr, hk_binder_copy_decide,
 				    copy_pre, &in);
-	if (ret)
+	if (ret) {
 		goto err_copy;
+	}
 
 	ret = hk_binder_install_one(b, &b->tx_hook,
 				    in.tx_addr ? NULL : tx_sym,
@@ -431,25 +448,29 @@ err_tx:
 	WRITE_ONCE(b->draining, true);
 	b->has_tx = READ_ONCE(b->tx_hook.state) != HK_HOOK_IDLE;
 	rret = hk_hook_remove(&b->tx_hook);
-	if (rret)
+	if (rret) {
 		goto err_pending;
+	}
 	b->has_tx = false;
 err_copy:
 	WRITE_ONCE(b->draining, true);
 	rret = hk_hook_remove(&b->copy_hook);
-	if (rret)
+	if (rret) {
 		goto err_pending;
+	}
 err_ioctl:
 	WRITE_ONCE(b->draining, true);
 	rret = hk_hook_remove(&b->ioctl_hook);
-	if (rret)
+	if (rret) {
 		goto err_pending;
+	}
 	hk_wait_tasks_rcu();
 	hk_binder_wait_idle(b);
 #ifndef HK_NO_CFI
 	rret = hk_binder_restore_cfi(b);
-	if (rret)
+	if (rret) {
 		goto err_pending;
+	}
 #endif
 	hk_log(HK_LOG_WARN, "binder trace install failed %d\n", ret);
 	return ret;
@@ -473,58 +494,62 @@ int hk_binder_install(struct hk_binder *b, const struct hk_binder_cfg *cfg)
 	return ret;
 }
 
+static void hk_binder_disable_hook(struct hk_hook *h, bool enabled, int *first)
+{
+	int ret;
+
+	if (!enabled || h->state == HK_HOOK_IDLE) {
+		return;
+	}
+	ret = hk_hook_disable(h);
+	if (ret && !*first) {
+		*first = ret;
+	}
+}
+
+static void hk_binder_free_hook(struct hk_hook *h, bool enabled, int *first)
+{
+	int ret;
+
+	if (!enabled || (h->state != HK_HOOK_DISABLED &&
+			 h->state != HK_HOOK_PREPARED)) {
+		return;
+	}
+	ret = hk_hook_free(h);
+	if (ret && !*first) {
+		*first = ret;
+	}
+}
+
 static int hk_binder_remove_one_locked(struct hk_binder *b)
 {
 	int first = 0;
+#ifndef HK_NO_CFI
 	int ret;
+#endif
 
-	if (!b || !b->inited)
+	if (!b || !b->inited) {
 		return -EINVAL;
+	}
 
 	WRITE_ONCE(b->draining, true);
-	if (b->has_tx && b->tx_hook.state != HK_HOOK_IDLE) {
-		ret = hk_hook_disable(&b->tx_hook);
-		if (ret && !first)
-			first = ret;
-	}
-	if (b->copy_hook.state != HK_HOOK_IDLE) {
-		ret = hk_hook_disable(&b->copy_hook);
-		if (ret && !first)
-			first = ret;
-	}
-	if (b->ioctl_hook.state != HK_HOOK_IDLE) {
-		ret = hk_hook_disable(&b->ioctl_hook);
-		if (ret && !first)
-			first = ret;
-	}
+	hk_binder_disable_hook(&b->tx_hook, b->has_tx, &first);
+	hk_binder_disable_hook(&b->copy_hook, true, &first);
+	hk_binder_disable_hook(&b->ioctl_hook, true, &first);
 
 	hk_wait_tasks_rcu();
 	hk_binder_wait_idle(b);
 
-	if (b->has_tx && (b->tx_hook.state == HK_HOOK_DISABLED ||
-			  b->tx_hook.state == HK_HOOK_PREPARED)) {
-		ret = hk_hook_free(&b->tx_hook);
-		if (ret && !first)
-			first = ret;
-	}
-	if (b->copy_hook.state == HK_HOOK_DISABLED ||
-	    b->copy_hook.state == HK_HOOK_PREPARED) {
-		ret = hk_hook_free(&b->copy_hook);
-		if (ret && !first)
-			first = ret;
-	}
-	if (b->ioctl_hook.state == HK_HOOK_DISABLED ||
-	    b->ioctl_hook.state == HK_HOOK_PREPARED) {
-		ret = hk_hook_free(&b->ioctl_hook);
-		if (ret && !first)
-			first = ret;
-	}
+	hk_binder_free_hook(&b->tx_hook, b->has_tx, &first);
+	hk_binder_free_hook(&b->copy_hook, true, &first);
+	hk_binder_free_hook(&b->ioctl_hook, true, &first);
 
 #ifndef HK_NO_CFI
 	if (!first) {
 		ret = hk_binder_restore_cfi(b);
-		if (ret)
+		if (ret) {
 			first = ret;
+		}
 	}
 #endif
 
@@ -570,8 +595,9 @@ void hk_binder_exit(void)
 	struct hk_binder *tmp;
 
 	mutex_lock(&g_binder_ctl_lock);
-	list_for_each_entry_safe(b, tmp, &g_binders, list)
+	list_for_each_entry_safe(b, tmp, &g_binders, list) {
 		(void)hk_binder_remove_one_locked(b);
+	}
 	mutex_unlock(&g_binder_ctl_lock);
 }
 

@@ -11,6 +11,9 @@
 
 #include "hk.h"
 
+#define HK_SIGNAL_MAX_ARG		8U
+#define HK_SIGNAL_DEFAULT_REGS_ARG	3U
+
 struct pt_regs;
 
 struct hk_signal_ctx {

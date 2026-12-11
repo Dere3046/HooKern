@@ -222,14 +222,17 @@ static void hk_clean_inval_ready(void)
 	unsigned long fn;
 	bool has_icache;
 
-	if (g_clean_inval)
+	if (g_clean_inval) {
 		return;
+	}
 	fn = hk_resolve("caches_clean_inval_pou");
-	if (!fn)
+	if (!fn) {
 		fn = hk_resolve("__flush_icache_range");
+	}
 	has_icache = !!fn;
-	if (!fn)
+	if (!fn) {
 		fn = hk_resolve("dcache_clean_inval_poc");
+	}
 	if (fn) {
 		g_clean_inval_has_icache = has_icache;
 		g_clean_inval = (clean_inval_fn)fn;
@@ -312,10 +315,12 @@ static int hk_patch_slot_index(int *out)
 static __nocfi noinline int call_clean_inval(unsigned long start,
 					     unsigned long end)
 {
-	if (g_clean_inval)
+	if (g_clean_inval) {
 		g_clean_inval(start, end);
-	if (!g_clean_inval || !g_clean_inval_has_icache)
+	}
+	if (!g_clean_inval || !g_clean_inval_has_icache) {
 		hk_flush_icache_range(start, end);
+	}
 	return 0;
 }
 
@@ -1236,17 +1241,22 @@ bool hk_patch_kernel_primitive_ok(unsigned long addr)
  */
 int hk_va_kind(unsigned long va)
 {
-	if (hk_core_text(va))
+	if (hk_core_text(va)) {
 		return HK_VA_IMAGE_TEXT;
-	if (hk_kernel_image_addr(va))
+	}
+	if (hk_kernel_image_addr(va)) {
 		return HK_VA_IMAGE_DATA;
-	if (!va)
+	}
+	if (!va) {
 		return HK_VA_USER;
+	}
 	if (call_find_vm_area((const void *)va) ||
-	    (!g_find_vm_area && is_vmalloc_addr((const void *)va)))
+	    (!g_find_vm_area && is_vmalloc_addr((const void *)va))) {
 		return HK_VA_VMALLOC;
-	if (va < TASK_SIZE)
+	}
+	if (va < TASK_SIZE) {
 		return HK_VA_USER;
+	}
 	return HK_VA_LINEAR;
 }
 
@@ -1277,8 +1287,9 @@ int hk_write_kernel(void *dst, const void *src, size_t len)
 	 * go through the library's own walk instead, so no caller has to know and
 	 * nothing warns
 	 */
-	if (!hk_patch_kernel_primitive_ok(addr))
+	if (!hk_patch_kernel_primitive_ok(addr)) {
 		return hk_write_fixmap(dst, src, len);
+	}
 	mutex_lock(&g_patch_lock);
 	ret = hk_insn_patch_run(addr, src, len);
 	mutex_unlock(&g_patch_lock);
@@ -1298,16 +1309,18 @@ int hk_write_one(void *dst, u32 insn)
  */
 int hk_write_direct(void *dst, const void *src, size_t len)
 {
-	if (!dst || !src || !len)
+	if (!dst || !src || !len) {
 		return -EINVAL;
+	}
 	hk_store_bytes(dst, src, len);
 	return call_clean_inval((unsigned long)dst, (unsigned long)dst + len);
 }
 
 __nocfi noinline int hk_write_text(void *dst, const void *src, size_t len)
 {
-	if (g_write)
+	if (g_write) {
 		return g_write(dst, src, len);
+	}
 	return hk_write_kernel(dst, src, len);
 }
 
@@ -1327,12 +1340,15 @@ int hk_patch_write(void *dst, unsigned long val)
 
 int hk_patch_write_by(void *dst, unsigned long val, const struct hk_write *w)
 {
-	if (!dst || ((unsigned long)dst & (sizeof(val) - 1)))
+	if (!dst || ((unsigned long)dst & (sizeof(val) - 1))) {
 		return -EINVAL;
-	if (!hk_addr_valid((unsigned long)dst))
+	}
+	if (!hk_addr_valid((unsigned long)dst)) {
 		return -EIO;
-	if (w)
+	}
+	if (w) {
 		return hk_write_run(dst, &val, sizeof(val), w);
+	}
 	return hk_write_text(dst, &val, sizeof(val));
 }
 
@@ -1447,8 +1463,9 @@ int hk_patch_commit_by(struct hk_patch_set *set, const struct hk_write *w)
 		}
 		hook->active = true;
 	}
-	if (!ret)
+	if (!ret) {
 		return 0;
+	}
 
 	rret = hk_patch_apply_buf(failed->dst, failed->orig, failed->len,
 				  writer);

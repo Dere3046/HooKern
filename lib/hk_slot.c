@@ -82,8 +82,9 @@ int hk_slot_hook(void **slot, void *repl, void **orig_out,
 	list_for_each_entry(ent, &g_slots, list) {
 		bool busy = ent->unhooking || ent->installing;
 
-		if (ent->slot != slot)
+		if (ent->slot != slot) {
 			continue;
+		}
 		spin_unlock_irqrestore(&g_slot_lock, flags);
 		kfree(new);
 		return busy ? -EBUSY : -EEXIST;
@@ -274,8 +275,9 @@ void hk_slot_exit(void)
 	int ret;
 
 	spin_lock_irqsave(&g_slot_lock, flags);
-	if (!++g_slot_exit_gen)
+	if (!++g_slot_exit_gen) {
 		g_slot_exit_gen = 1;
+	}
 	gen = g_slot_exit_gen;
 	spin_unlock_irqrestore(&g_slot_lock, flags);
 
@@ -285,16 +287,18 @@ void hk_slot_exit(void)
 		spin_lock_irqsave(&g_slot_lock, flags);
 		list_for_each_entry(ent, &g_slots, list) {
 			if (ent->installing || ent->unhooking ||
-			    ent->exit_gen == gen)
+			    ent->exit_gen == gen) {
 				continue;
+			}
 			found = ent;
 			break;
 		}
 		if (!found) {
 			list_for_each_entry(ent, &g_slot_broken, list) {
 				if (ent->installing || ent->unhooking ||
-				    ent->exit_gen == gen)
+				    ent->exit_gen == gen) {
 					continue;
+				}
 				found = ent;
 				from_broken = true;
 				break;
@@ -305,30 +309,35 @@ void hk_slot_exit(void)
 			found->exit_gen = gen;
 		}
 		spin_unlock_irqrestore(&g_slot_lock, flags);
-		if (!found)
+		if (!found) {
 			break;
+		}
 
 		writer = found->has_writer ? &found->writer : NULL;
 		ret = hk_patch_write_by(found->slot, (unsigned long)found->orig,
 					writer);
 		if (!ret && (copy_from_kernel_nofault(&now, found->slot,
 						      sizeof(now)) ||
-			     now != found->orig))
+			     now != found->orig)) {
 			ret = -EIO;
-		if (ret)
+		}
+		if (ret) {
 			hk_log(HK_LOG_WARN, "slot restore %p failed %d\n",
 			       found->slot, ret);
+		}
 
 		spin_lock_irqsave(&g_slot_lock, flags);
 		if (ret) {
 			found->unhooking = false;
-			if (!from_broken)
+			if (!from_broken) {
 				list_move(&found->list, &g_slot_broken);
+			}
 		} else {
 			list_del(&found->list);
 		}
 		spin_unlock_irqrestore(&g_slot_lock, flags);
-		if (!ret)
+		if (!ret) {
 			kfree(found);
+		}
 	}
 }

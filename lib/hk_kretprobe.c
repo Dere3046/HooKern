@@ -16,6 +16,9 @@
 #include "hk_kprobe.h"
 #include "hk_kretprobe.h"
 
+#define HK_KRETPROBE_MIN_MAXACTIVE	64
+#define HK_KRETPROBE_CPU_MULT		16
+
 typedef int (*register_kretprobe_fn)(struct kretprobe *rp);
 typedef void (*unregister_kretprobe_fn)(struct kretprobe *rp);
 
@@ -44,8 +47,9 @@ static __nocfi noinline int call_register_kretprobe(struct kretprobe *rp)
 		fn = (register_kretprobe_fn)hk_resolve("register_kretprobe");
 		WRITE_ONCE(g_register_kretprobe, fn);
 	}
-	if (!fn)
+	if (!fn) {
 		return -ENODATA;
+	}
 	return fn(rp);
 }
 
@@ -58,8 +62,9 @@ static __nocfi noinline int call_unregister_kretprobe(struct kretprobe *rp)
 		fn = (unregister_kretprobe_fn)hk_resolve("unregister_kretprobe");
 		WRITE_ONCE(g_unregister_kretprobe, fn);
 	}
-	if (!fn)
+	if (!fn) {
 		return -ENODATA;
+	}
 	fn(rp);
 	return 0;
 }
@@ -83,7 +88,7 @@ static void hk_kretprobe_fail(const char *label, int ret,
 static void hk_kretprobe_fail_route(const struct hk_kretprobe *h, int ret)
 {
 	struct hk_kprobe_report rep;
-	char label[48];
+	char label[HK_PROBE_LABEL_LEN];
 
 	hk_kretprobe_label(h, label, sizeof(label));
 	memset(&rep, 0, sizeof(rep));
@@ -107,10 +112,11 @@ static void hk_kretprobe_fail_route(const struct hk_kretprobe *h, int ret)
 /* an unregistered probe on module text is a use after free, say so */
 static int hk_kretprobe_drop(struct hk_kretprobe *h)
 {
-	char label[48];
+	char label[HK_PROBE_LABEL_LEN];
 
-	if (!call_unregister_kretprobe(&h->rp))
+	if (!call_unregister_kretprobe(&h->rp)) {
 		return 0;
+	}
 
 	hk_kretprobe_label(h, label, sizeof(label));
 	hk_log(HK_LOG_WARN,
@@ -127,17 +133,18 @@ static int hk_kretprobe_install_one(struct hk_kretprobe *h, const char *sym,
 	struct hk_kretprobe_node *node;
 	struct hk_kretprobe_node *ent;
 	unsigned long flags;
-	char label[48];
+	char label[HK_PROBE_LABEL_LEN];
 	bool busy;
 	int maxactive;
 	int ret;
 
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node) {
-		if (sym)
+		if (sym) {
 			strscpy(label, sym, sizeof(label));
-		else
+		} else {
 			snprintf(label, sizeof(label), "0x%lx", addr);
+		}
 		hk_log(HK_LOG_WARN,
 		       "kretprobe %s failed -ENOMEM, no tracking node\n",
 		       label);
@@ -146,8 +153,9 @@ static int hk_kretprobe_install_one(struct hk_kretprobe *h, const char *sym,
 
 	spin_lock_irqsave(&g_kretprobe_lock, flags);
 	list_for_each_entry(ent, &g_kretprobes, list) {
-		if (ent->hook != h)
+		if (ent->hook != h) {
 			continue;
+		}
 		busy = ent->installing || ent->removing;
 		spin_unlock_irqrestore(&g_kretprobe_lock, flags);
 		kfree(node);
@@ -167,9 +175,12 @@ static int hk_kretprobe_install_one(struct hk_kretprobe *h, const char *sym,
 	h->rp.handler = handler;
 	h->rp.data_size = data_size;
 	h->rp.maxactive = maxactive;
-	if (h->rp.maxactive <= 0)
-		h->rp.maxactive = max_t(unsigned int, 64,
-					num_possible_cpus() * 16);
+	if (h->rp.maxactive <= 0) {
+		h->rp.maxactive = max_t(unsigned int,
+					HK_KRETPROBE_MIN_MAXACTIVE,
+					num_possible_cpus() *
+					HK_KRETPROBE_CPU_MULT);
+	}
 
 	ret = call_register_kretprobe(&h->rp);
 	if (ret) {
@@ -196,8 +207,9 @@ int hk_kretprobe_install_ex(struct hk_kretprobe *h, const char *sym,
 			    kretprobe_handler_t handler,
 			    size_t data_size)
 {
-	if (!h || !sym || !handler)
+	if (!h || !sym || !handler) {
 		return -EINVAL;
+	}
 	return hk_kretprobe_install_one(h, sym, 0, entry, handler, data_size);
 }
 
@@ -206,8 +218,9 @@ int hk_kretprobe_install_ex_at(struct hk_kretprobe *h, unsigned long addr,
 			       kretprobe_handler_t handler,
 			       size_t data_size)
 {
-	if (!h || !addr || !handler || !hk_insn_addr_ok(addr))
+	if (!h || !addr || !handler || !hk_insn_addr_ok(addr)) {
 		return -EINVAL;
+	}
 	return hk_kretprobe_install_one(h, NULL, addr, entry, handler,
 				       data_size);
 }
@@ -275,8 +288,9 @@ void hk_kretprobe_exit(void)
 	int ret;
 
 	spin_lock_irqsave(&g_kretprobe_lock, flags);
-	if (!++g_kretprobe_exit_gen)
+	if (!++g_kretprobe_exit_gen) {
 		g_kretprobe_exit_gen = 1;
+	}
 	gen = g_kretprobe_exit_gen;
 	spin_unlock_irqrestore(&g_kretprobe_lock, flags);
 
@@ -285,26 +299,30 @@ void hk_kretprobe_exit(void)
 		spin_lock_irqsave(&g_kretprobe_lock, flags);
 		list_for_each_entry(node, &g_kretprobes, list) {
 			if (node->installing || node->removing ||
-			    node->exit_gen == gen)
+			    node->exit_gen == gen) {
 				continue;
+			}
 			node->removing = true;
 			node->exit_gen = gen;
 			found = node;
 			break;
 		}
 		spin_unlock_irqrestore(&g_kretprobe_lock, flags);
-		if (!found)
+		if (!found) {
 			break;
+		}
 
 		ret = hk_kretprobe_drop(found->hook);
 		spin_lock_irqsave(&g_kretprobe_lock, flags);
-		if (ret)
+		if (ret) {
 			found->removing = false;
-		else
+		} else {
 			list_del(&found->list);
+		}
 		spin_unlock_irqrestore(&g_kretprobe_lock, flags);
-		if (!ret)
+		if (!ret) {
 			kfree(found);
+		}
 	}
 }
 

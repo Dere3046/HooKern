@@ -106,8 +106,9 @@ static int hk_cfi_patch_target(const char *what, unsigned long fn, bool mov_ret,
 
 	slot = hk_cfi_find(fn);
 	if (!slot) {
-		if (g_cfi_saved_count >= HK_CFI_MAX_SYMS)
+		if (g_cfi_saved_count >= HK_CFI_MAX_SYMS) {
 			return -ENOSPC;
+		}
 		slot = &g_cfi_saved[g_cfi_saved_count++];
 		is_new = true;
 	}

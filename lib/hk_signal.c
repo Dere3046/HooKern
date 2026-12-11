@@ -26,7 +26,7 @@ static DEFINE_MUTEX(g_signal_ctl_lock);
 static struct hk_kprobe g_signal_kp;
 static bool g_signal_armed;
 static unsigned int g_signal_sig_arg;
-static unsigned int g_signal_regs_arg = 3;
+static unsigned int g_signal_regs_arg = HK_SIGNAL_DEFAULT_REGS_ARG;
 static bool g_signal_exit_reg;
 
 static struct hk_exit_ops g_signal_exit_ops = {
@@ -136,10 +136,12 @@ static int hk_signal_pre(struct kprobe *p, struct pt_regs *regs)
 	/* setup_rt_frame passes interrupted user pt_regs in caller arg slot */
 	user = (struct pt_regs *)hk_regs_arg(regs,
 					    READ_ONCE(g_signal_regs_arg));
-	if (!user || !hk_addr_valid((unsigned long)user))
+	if (!user || !hk_addr_valid((unsigned long)user)) {
 		return 0;
-	if (copy_from_kernel_nofault(&pc, &user->pc, sizeof(pc)))
+	}
+	if (copy_from_kernel_nofault(&pc, &user->pc, sizeof(pc))) {
 		return 0;
+	}
 	signal = (int)hk_regs_arg(regs, READ_ONCE(g_signal_sig_arg));
 
 	/* collect matching callbacks under lock so handlers may unregister unlocked */
@@ -223,10 +225,12 @@ int hk_signal_install(const struct hk_signal_cfg *cfg)
 	in.size = sizeof(in);
 	if (cfg) {
 		ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
-		if (ret)
+		if (ret) {
 			goto out_unlock;
+		}
 	}
-	if (in.sig_arg >= 8 || (in.regs_arg_set && in.regs_arg >= 8)) {
+	if (in.sig_arg >= HK_SIGNAL_MAX_ARG ||
+	    (in.regs_arg_set && in.regs_arg >= HK_SIGNAL_MAX_ARG)) {
 		ret = -EINVAL;
 		goto out_unlock;
 	}
@@ -235,7 +239,8 @@ int hk_signal_install(const struct hk_signal_cfg *cfg)
 	old_sig_arg = READ_ONCE(g_signal_sig_arg);
 	old_regs_arg = READ_ONCE(g_signal_regs_arg);
 	WRITE_ONCE(g_signal_sig_arg, in.sig_arg);
-	WRITE_ONCE(g_signal_regs_arg, in.regs_arg_set ? in.regs_arg : 3);
+	WRITE_ONCE(g_signal_regs_arg,
+		   in.regs_arg_set ? in.regs_arg : HK_SIGNAL_DEFAULT_REGS_ARG);
 
 	memset(&info, 0, sizeof(info));
 	info.size = sizeof(info);
@@ -276,11 +281,13 @@ int hk_signal_uninstall(void)
 	int ret = 0;
 
 	mutex_lock(&g_signal_ctl_lock);
-	if (!READ_ONCE(g_signal_armed))
+	if (!READ_ONCE(g_signal_armed)) {
 		goto out_unlock;
+	}
 	ret = hk_kprobe_remove(&g_signal_kp);
-	if (!ret)
+	if (!ret) {
 		WRITE_ONCE(g_signal_armed, false);
+	}
 out_unlock:
 	mutex_unlock(&g_signal_ctl_lock);
 	return ret;

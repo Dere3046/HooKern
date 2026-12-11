@@ -70,8 +70,10 @@ struct hk_hook_cfg {
 	void (*on_orig)(unsigned long orig, void *arg);
 	void *orig_arg;
 
+#define HK_HOOK_MAX_CANDS	4
+
 	enum hk_hook_mode mode;
-	enum hk_hook_mode order[4];
+	enum hk_hook_mode order[HK_HOOK_MAX_CANDS];
 	hk_hook_pick_fn pick;
 	void *pick_arg;
 

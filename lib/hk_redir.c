@@ -47,28 +47,34 @@ static module_put_fn g_module_put;
 
 static int hk_redir_pin_resolve(void)
 {
-	if (!hk_resolve("unregister_kretprobe"))
+	if (!hk_resolve("unregister_kretprobe")) {
 		return -ENODATA;
-	if (!g_module_get)
+	}
+	if (!g_module_get) {
 		g_module_get = (module_get_fn)hk_resolve("try_module_get");
-	if (!g_module_put)
+	}
+	if (!g_module_put) {
 		g_module_put = (module_put_fn)hk_resolve("module_put");
-	if (!g_module_get || !g_module_put)
+	}
+	if (!g_module_get || !g_module_put) {
 		return -ENODATA;
+	}
 	return 0;
 }
 
 static __nocfi noinline bool hk_redir_get_ref(void)
 {
-	if (!g_module_get || !THIS_MODULE)
+	if (!g_module_get || !THIS_MODULE) {
 		return false;
+	}
 	return g_module_get(THIS_MODULE);
 }
 
 static __nocfi noinline void hk_redir_put_ref(void)
 {
-	if (!g_module_put || !THIS_MODULE)
+	if (!g_module_put || !THIS_MODULE) {
 		return;
+	}
 	g_module_put(THIS_MODULE);
 }
 #endif
@@ -112,35 +118,41 @@ static int hk_redir_pre(struct kprobe *p, struct pt_regs *regs)
 	bool pinned = false;
 #endif
 
-	if (!READ_ONCE(r->live))
+	if (!READ_ONCE(r->live)) {
 		return 0;
+	}
 
 #ifndef HK_NO_KRETPROBE
 	if (r->pin) {
-		if (!hk_redir_get_ref())
+		if (!hk_redir_get_ref()) {
 			return 0;
+		}
 		pinned = true;
 	}
 #endif
 
 	if (r->guard == HK_REDIR_GUARD_CALLER) {
-		if (within_module(hk_pac_strip(regs->regs[30]), THIS_MODULE))
+		if (within_module(hk_pac_strip(regs->regs[HK_REG_LR]),
+				  THIS_MODULE)) {
 			goto out;
+		}
 	} else if (!hk_redir_guard_enter(r)) {
 		goto out;
 	}
 
 #ifndef HK_NO_KRETPROBE
-	if (pinned)
+	if (pinned) {
 		atomic_inc(&g_redir_inflight);
+	}
 #endif
 	hk_regs_redirect(regs, READ_ONCE(r->repl));
 	return 1;
 
 out:
 #ifndef HK_NO_KRETPROBE
-	if (pinned)
+	if (pinned) {
 		hk_redir_put_ref();
+	}
 #endif
 	return 0;
 }
@@ -203,10 +215,12 @@ static int hk_redir_install_at_locked(struct hk_redir *r, unsigned long addr,
 	bool pin;
 	int ret;
 
-	if (!r || !addr || !repl)
+	if (!r || !addr || !repl) {
 		return -EINVAL;
-	if (READ_ONCE(r->live) || r->pending)
+	}
+	if (READ_ONCE(r->live) || r->pending) {
 		return -EALREADY;
+	}
 	if (!hk_insn_addr_ok(addr) || !hk_insn_addr_ok(repl))
 		return -EINVAL;
 	if (how != HK_REDIR_KPROBE)
@@ -293,10 +307,12 @@ static int hk_redir_install_locked(struct hk_redir *r, const char *sym,
 	unsigned long repl;
 	int ret;
 
-	if (!r || !sym || !repl_sym)
+	if (!r || !sym || !repl_sym) {
 		return -EINVAL;
-	if (READ_ONCE(r->live) || r->pending)
+	}
+	if (READ_ONCE(r->live) || r->pending) {
 		return -EALREADY;
+	}
 
 	if (how == HK_REDIR_TEXT) {
 #ifdef HK_NO_INLINE
@@ -379,8 +395,9 @@ static int hk_redir_remove_locked(struct hk_redir *r)
 	int ret;
 #endif
 
-	if (!r || (!r->live && !r->pending))
+	if (!r || (!r->live && !r->pending)) {
 		return -EINVAL;
+	}
 
 	hk_redir_stuck(r);
 	WRITE_ONCE(r->live, false);
@@ -390,8 +407,9 @@ static int hk_redir_remove_locked(struct hk_redir *r)
 		return -EOPNOTSUPP;
 #else
 		ret = hk_inline_remove(&r->u.text);
-		if (ret)
+		if (ret) {
 			return ret;
+		}
 		hk_redir_unstuck(r);
 		return 0;
 #endif
@@ -401,16 +419,19 @@ static int hk_redir_remove_locked(struct hk_redir *r)
 	return -EOPNOTSUPP;
 #else
 	ret = hk_kprobe_remove(&r->u.kprobe);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 
 	if (r->pin) {
 #ifndef HK_NO_KRETPROBE
 		ret = hk_redir_drain();
-		if (!ret)
+		if (!ret) {
 			ret = hk_kretprobe_remove(&r->retprobe);
-		if (ret)
+		}
+		if (ret) {
 			return ret;
+		}
 #endif
 	} else {
 		hk_wait_tasks_rcu();
