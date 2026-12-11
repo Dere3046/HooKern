@@ -107,7 +107,12 @@ unsigned long hk_resolve(const char *name);
 unsigned long hk_resolve_next(unsigned long addr);
 void hk_log(enum hk_log_level level, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
+#define HK_NEAR_ALLOC_RANGE	0x07f00000UL
+#define HK_EXIT_BATCH_MAX	32
+#define HK_PROBE_LABEL_LEN	48
+
 void *hk_exec_alloc(size_t size);
+void *hk_exec_alloc_near(size_t size, unsigned long target);
 void hk_exec_free(void *mem, size_t size);
 
 struct hk_exit_ops {

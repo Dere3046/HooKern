@@ -6,6 +6,7 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -17,6 +18,7 @@
 #ifndef HK_NO_COMPAT
 struct hk_sighook_compat_node {
 	struct list_head list;
+	struct rcu_head rcu;
 	struct hk_signal_rule rule;
 	hk_sighook_fn fn;
 	void *priv;
@@ -94,7 +96,7 @@ void hk_sighook_del(hk_sighook_fn fn)
 	list_for_each_entry_safe(node, tmp, &drop, list) {
 		(void)hk_signal_remove(&node->rule);
 		list_del(&node->list);
-		kfree(node);
+		kfree_rcu(node, rcu);
 	}
 }
 
@@ -147,10 +149,12 @@ void hk_sighook_exit(void)
 	list_splice_init(&g_sighook_compat, &drop);
 	spin_unlock_irqrestore(&g_sighook_compat_lock, flags);
 
+	synchronize_rcu();
 	list_for_each_entry_safe(node, tmp, &drop, list) {
 		list_del(&node->list);
 		kfree(node);
 	}
+	rcu_barrier();
 #else
 	hk_signal_exit();
 #endif

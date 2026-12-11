@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/printk.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
@@ -43,78 +44,21 @@ typedef void *(*hk_vmalloc_node_range_fn)(unsigned long size,
 					  int node,
 					  const void *caller);
 
-/*
- * the body of a function whose address was taken is named name$type on a clang cfi
- * build, and the suffix is not something a caller can know. the walk that used to
- * find it goes through the kernel's symbol iterator, whose callback is four
- * arguments on one kernel and three on another, and passing the wrong one is a cfi
- * failure rather than a wrong answer. the stub the plain symbol names is a branch to
- * that body, so the body is reached by following it, which costs no callback and no
- * allocation and therefore also works from a probe handler
- */
-#define HK_STUB_FOLLOW 8
+typedef void (*hk_synchronize_rcu_tasks_fn)(void);
 
-static u32 hk_read_insn(unsigned long addr)
-{
-	u32 insn = 0;
-
-	if (copy_from_kernel_nofault(&insn, (const void *)addr, sizeof(insn)))
-		return 0;
-	return insn;
-}
-
-static unsigned long __nocfi hk_follow_stub(unsigned long addr)
-{
-	int i;
-
-	for (i = 0; i < HK_STUB_FOLLOW; i++) {
-		u32 insn = hk_read_insn(addr);
-		long disp;
-
-		if (!insn)
-			return 0;
-		if (hk_insn_is_bti(insn)) {
-			addr += 4;
-			continue;
-		}
-		/* a bare branch at the entry is the stub the cfi build leaves behind */
-		if ((insn & 0xFC000000) != 0x14000000)
-			return addr;
-		disp = (long)(insn & 0x03FFFFFF) << 2;
-		if (disp & (1L << 27))
-			disp |= ~((1L << 28) - 1);
-		addr += disp;
-	}
-	return 0;
-}
-
-static unsigned long __nocfi hk_resolve_cfi(const char *name)
-{
-	unsigned long addr = 0;
-
-	/* asking hk_resolve here would ask this function again */
-	if (g_cfg.resolve && (!g_exiting || g_teardown))
-		addr = g_cfg.resolve(name);
-	if (!addr || !hk_addr_valid(addr))
-		return 0;
-	return hk_follow_stub(addr);
-}
+static hk_vmalloc_node_range_fn g_vmalloc_node_range;
+static hk_synchronize_rcu_tasks_fn g_synchronize_rcu_tasks;
 
 __nocfi noinline unsigned long hk_resolve(const char *name)
 {
 	unsigned long addr;
 
-	if (!name)
+	if (!name || !g_cfg.resolve ||
+	    (READ_ONCE(g_exiting) && !READ_ONCE(g_teardown))) {
 		return 0;
-	if (g_cfg.resolve && (!g_exiting || g_teardown)) {
-		addr = g_cfg.resolve(name);
-		if (addr && hk_addr_valid(addr))
-			return addr;
 	}
-	addr = hk_resolve_cfi(name);
-	if (addr && hk_addr_valid(addr))
-		return addr;
-	return 0;
+	addr = g_cfg.resolve(name);
+	return addr && hk_addr_valid(addr) ? addr : 0;
 }
 
 __nocfi noinline unsigned long hk_resolve_next(unsigned long addr)
@@ -124,7 +68,8 @@ __nocfi noinline unsigned long hk_resolve_next(unsigned long addr)
 	if (!addr) {
 		return 0;
 	}
-	if (g_cfg.resolve_next && (!g_exiting || g_teardown)) {
+	if (g_cfg.resolve_next &&
+	    (!READ_ONCE(g_exiting) || READ_ONCE(g_teardown))) {
 		next = g_cfg.resolve_next(addr);
 		if (next && hk_addr_valid(next) && next > addr) {
 			return next;
@@ -135,7 +80,8 @@ __nocfi noinline unsigned long hk_resolve_next(unsigned long addr)
 
 __nocfi noinline bool hk_addr_valid(unsigned long v)
 {
-	if (g_cfg.addr_valid && (!g_exiting || g_teardown))
+	if (g_cfg.addr_valid &&
+	    (!READ_ONCE(g_exiting) || READ_ONCE(g_teardown)))
 		return g_cfg.addr_valid(v, g_cfg.addr_arg);
 	return hk_ker_addr_ok(v);
 }
@@ -168,7 +114,7 @@ __nocfi noinline void hk_log(enum hk_log_level level, const char *fmt, ...)
 	vscnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 
-	if (g_cfg.log && !g_exiting) {
+	if (g_cfg.log && !READ_ONCE(g_exiting)) {
 		g_cfg.log(level, buf, g_cfg.log_arg);
 		return;
 	}
@@ -185,26 +131,73 @@ __nocfi noinline void hk_log(enum hk_log_level level, const char *fmt, ...)
 	}
 }
 
-__nocfi noinline void *hk_exec_alloc(size_t size)
+__nocfi noinline void *hk_exec_alloc_near(size_t size, unsigned long target)
 {
 	hk_vmalloc_node_range_fn fn;
-	const char *name = "__vmalloc_node_range";
+	unsigned long vm_lo = VMALLOC_START;
+	unsigned long lo;
+	unsigned long hi;
+	void *mem;
 
 	if (!size)
 		return NULL;
-	if (g_cfg.alloc_exec && !g_exiting)
+	if (g_cfg.alloc_exec && !READ_ONCE(g_exiting))
 		return g_cfg.alloc_exec(size, g_cfg.alloc_arg);
 
+	fn = READ_ONCE(g_vmalloc_node_range);
+	if (!fn) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-	name = "__vmalloc_node_range_noprof";
+		fn = (hk_vmalloc_node_range_fn)
+			hk_resolve("__vmalloc_node_range_noprof");
 #endif
-	fn = (hk_vmalloc_node_range_fn)hk_resolve(name);
-	if (!fn || !hk_addr_valid((unsigned long)fn))
-		return NULL;
-	return fn(size, 1, VMALLOC_START, VMALLOC_END,
+		if (!fn) {
+			fn = (hk_vmalloc_node_range_fn)
+				hk_resolve("__vmalloc_node_range");
+		}
+		if (!fn) {
+			return NULL;
+		}
+		WRITE_ONCE(g_vmalloc_node_range, fn);
+	}
+
+	if (target) {
+		size_t aligned_size = PAGE_ALIGN(size);
+
+#ifdef MODULES_VADDR
+		vm_lo = min_t(unsigned long, MODULES_VADDR, VMALLOC_START);
+#endif
+		lo = target > HK_NEAR_ALLOC_RANGE ?
+			target - HK_NEAR_ALLOC_RANGE : 0;
+		hi = target > ULONG_MAX - HK_NEAR_ALLOC_RANGE ?
+			ULONG_MAX : target + HK_NEAR_ALLOC_RANGE;
+		lo = max(lo, vm_lo);
+		hi = min_t(unsigned long, hi, VMALLOC_END) & PAGE_MASK;
+		if (lo <= hi && hi - lo >= PAGE_SIZE) {
+			lo = PAGE_ALIGN(lo);
+		} else {
+			lo = hi;
+		}
+		if (aligned_size >= size && hi > lo &&
+		    aligned_size <= hi - lo) {
+			mem = fn(size, PAGE_SIZE, lo, hi,
+				 GFP_KERNEL | __GFP_NOWARN, PAGE_KERNEL_EXEC,
+				 VM_FLUSH_RESET_PERMS, NUMA_NO_NODE,
+				 __builtin_return_address(0));
+			if (mem) {
+				return mem;
+			}
+		}
+	}
+
+	return fn(size, PAGE_SIZE, VMALLOC_START, VMALLOC_END,
 		  GFP_KERNEL | __GFP_NOWARN, PAGE_KERNEL_EXEC,
 		  VM_FLUSH_RESET_PERMS, NUMA_NO_NODE,
 		  __builtin_return_address(0));
+}
+
+void *hk_exec_alloc(size_t size)
+{
+	return hk_exec_alloc_near(size, 0);
 }
 
 __nocfi noinline void hk_exec_free(void *mem, size_t size)
@@ -423,12 +416,14 @@ int hk_env_init(const struct hk_env *env)
 		return -EINVAL;
 	if ((!!in.alloc_exec) != (!!in.free_exec))
 		return -EINVAL;
-	if (g_cfg.resolve && !g_exiting)
+	if (g_cfg.resolve && !READ_ONCE(g_exiting))
 		return -EALREADY;
 
 	g_cfg = in;
-	g_exiting = false;
-	g_teardown = false;
+	WRITE_ONCE(g_vmalloc_node_range, NULL);
+	WRITE_ONCE(g_synchronize_rcu_tasks, NULL);
+	WRITE_ONCE(g_exiting, false);
+	WRITE_ONCE(g_teardown, false);
 	hk_patch_set_write(in.write);
 	hk_patch_init();
 	hk_log(HK_LOG_INFO, "init\n");
@@ -451,8 +446,6 @@ int hk_init(const struct hk_cfg *cfg)
 	return hk_env_init(&env);
 }
 #endif
-
-typedef void (*hk_synchronize_rcu_tasks_fn)(void);
 
 /*
  * the default notice is a warning, the level this library uses for a condition it
@@ -493,55 +486,138 @@ __nocfi noinline void hk_notice(enum hk_notice what, const char *detail)
  */
 __nocfi noinline void hk_wait_tasks_rcu(void)
 {
-	hk_synchronize_rcu_tasks_fn fn;
-	unsigned long sym = hk_resolve("synchronize_rcu_tasks");
+	hk_synchronize_rcu_tasks_fn fn = READ_ONCE(g_synchronize_rcu_tasks);
 
-	if (!sym || !hk_addr_valid(sym)) {
-		pr_warn_once("[lkmhook] synchronize_rcu_tasks not found, "
-			     "a freed trampoline may still be running\n");
-		return;
+	if (!fn) {
+		fn = (hk_synchronize_rcu_tasks_fn)
+			hk_resolve("synchronize_rcu_tasks");
+		if (!fn) {
+			pr_warn_once("[lkmhook] no synchronize_rcu_tasks, trampoline may be live\n");
+			return;
+		}
+		WRITE_ONCE(g_synchronize_rcu_tasks, fn);
 	}
-	fn = (hk_synchronize_rcu_tasks_fn)sym;
 	fn();
 }
 
 static __nocfi noinline void hk_run_exit_ops(void)
 {
 	struct hk_exit_ops *ops;
+	struct list_head *cursor;
+	struct list_head *pos;
 	unsigned long flags;
-	void (*fns[16])(void);
-	unsigned int count = 0;
-	unsigned int i;
+	void (*fns_stack[HK_EXIT_BATCH_MAX])(void);
+	void (**fns)(void) = fns_stack;
+	size_t total = 0;
+	size_t actual = 0;
+	size_t count = 0;
+	size_t i;
+	bool allocated = false;
 
 	spin_lock_irqsave(&g_exit_lock, flags);
 	list_for_each_entry(ops, &g_exit_ops, list) {
-		if (ops->exit && count < ARRAY_SIZE(fns))
-			fns[count++] = ops->exit;
+		if (ops->exit) {
+			total++;
+		}
 	}
 	spin_unlock_irqrestore(&g_exit_lock, flags);
 
-	for (i = 0; i < count; i++)
-		fns[i]();
+	if (total > ARRAY_SIZE(fns_stack)) {
+		fns = kmalloc_array(total, sizeof(*fns), GFP_KERNEL);
+		if (fns) {
+			allocated = true;
+		}
+	}
+	if (allocated || total <= ARRAY_SIZE(fns_stack)) {
+		spin_lock_irqsave(&g_exit_lock, flags);
+		list_for_each_entry(ops, &g_exit_ops, list) {
+			if (ops->exit) {
+				actual++;
+			}
+		}
+		if (actual <= (allocated ? total : ARRAY_SIZE(fns_stack))) {
+			count = 0;
+			list_for_each_entry_reverse(ops, &g_exit_ops, list) {
+				if (ops->exit) {
+					fns[count++] = ops->exit;
+				}
+			}
+			spin_unlock_irqrestore(&g_exit_lock, flags);
+			for (i = 0; i < count; i++) {
+				fns[i]();
+			}
+			if (allocated) {
+				kfree(fns);
+			}
+			return;
+		}
+		spin_unlock_irqrestore(&g_exit_lock, flags);
+	}
+	if (allocated) {
+		kfree(fns);
+	}
+
+	/* drain callbacks in reverse batches */
+	spin_lock_irqsave(&g_exit_lock, flags);
+	cursor = g_exit_ops.prev;
+	spin_unlock_irqrestore(&g_exit_lock, flags);
+	while (cursor != &g_exit_ops) {
+		count = 0;
+		spin_lock_irqsave(&g_exit_lock, flags);
+		while (cursor != &g_exit_ops && count < ARRAY_SIZE(fns_stack)) {
+			pos = cursor;
+			cursor = cursor->prev;
+			ops = list_entry(pos, struct hk_exit_ops, list);
+			if (ops->exit) {
+				fns_stack[count++] = ops->exit;
+			}
+		}
+		spin_unlock_irqrestore(&g_exit_lock, flags);
+		for (i = 0; i < count; i++) {
+			fns_stack[i]();
+		}
+	}
 }
 
 static __nocfi noinline unsigned int hk_sum_exit_pending(void)
 {
 	struct hk_exit_ops *ops;
 	unsigned long flags;
-	unsigned int (*fns[16])(void);
-	unsigned int count = 0;
+	unsigned int (*fns[HK_EXIT_BATCH_MAX])(void);
+	unsigned int count;
 	unsigned int total = 0;
 	unsigned int i;
+	size_t skip = 0;
 
-	spin_lock_irqsave(&g_exit_lock, flags);
-	list_for_each_entry(ops, &g_exit_ops, list) {
-		if (ops->pending && count < ARRAY_SIZE(fns))
+	for (;;) {
+		size_t seen = 0;
+
+		count = 0;
+		spin_lock_irqsave(&g_exit_lock, flags);
+		list_for_each_entry(ops, &g_exit_ops, list) {
+			if (!ops->pending) {
+				continue;
+			}
+			if (seen++ < skip) {
+				continue;
+			}
 			fns[count++] = ops->pending;
+			if (count == ARRAY_SIZE(fns)) {
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&g_exit_lock, flags);
+		if (!count) {
+			break;
+		}
+		for (i = 0; i < count; i++) {
+			total += fns[i]();
+		}
+		if (count < ARRAY_SIZE(fns)) {
+			break;
+		}
+		skip += count;
 	}
-	spin_unlock_irqrestore(&g_exit_lock, flags);
-
-	for (i = 0; i < count; i++)
-		total += fns[i]();
 	return total;
 }
 
@@ -559,13 +635,13 @@ unsigned int hk_env_pending(void)
 
 void hk_env_exit(void)
 {
-	g_exiting = true;
-	g_teardown = true;
+	WRITE_ONCE(g_exiting, true);
+	WRITE_ONCE(g_teardown, true);
 	hk_run_exit_ops();
 	hk_kprobe_exit();
 	hk_kretprobe_exit();
 	hk_inline_exit();
-	g_teardown = false;
+	WRITE_ONCE(g_teardown, false);
 	hk_log(HK_LOG_INFO, "exit\n");
 }
 
@@ -583,7 +659,9 @@ void hk_env_wait_exit(void)
 		hk_env_exit();
 	}
 	hk_log(HK_LOG_INFO, "exit clean\n");
-	g_exiting = false;
+	memset(&g_cfg, 0, sizeof(g_cfg));
+	hk_patch_set_write(NULL);
+	WRITE_ONCE(g_exiting, false);
 }
 
 #ifndef HK_NO_COMPAT

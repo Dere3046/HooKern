@@ -14,7 +14,8 @@
 #include "hk_hook.h"
 #include "hk_patch.h"
 
-#define HK_BINDER_MAX_PAYLOAD 256
+#define HK_BINDER_MAX_PAYLOAD		256
+#define HK_BINDER_IDLE_TIMEOUT_MS	1000
 
 #define HK_BINDER_F_OPTIONAL_TX		(1U << 0)
 #define HK_BINDER_F_CFI_BYPASS		(1U << 1)

@@ -14,21 +14,27 @@
 
 #include "hk.h"
 #include "hk_hook.h"
+#include "hk_insn.h"
 
 #define HK_HOOK_DRAIN_MS	100
 
+/* lifecycle control precedes the tracking lock */
+static DEFINE_MUTEX(g_hook_ctl_lock);
 static DEFINE_MUTEX(g_hook_lock);
 static LIST_HEAD(g_hooks);
 static atomic_t g_hook_inflight = ATOMIC_INIT(0);
 static bool g_hook_exit_reg;
 
+#if !defined(HK_NO_KPROBE) && !defined(HK_NO_KRETPROBE)
 typedef bool (*hk_mod_get_fn)(struct module *mod);
 typedef void (*hk_mod_put_fn)(struct module *mod);
 
 static hk_mod_get_fn g_mod_get;
 static hk_mod_put_fn g_mod_put;
+#endif
 
 static void hk_hook_exit(void);
+static int hk_hook_free_locked(struct hk_hook *h);
 
 static unsigned int hk_hook_exit_pending(void)
 {
@@ -68,125 +74,203 @@ static void hk_hook_untrack(struct hk_hook *h)
 	mutex_unlock(&g_hook_lock);
 }
 
+#if !defined(HK_NO_INLINE) || !defined(HK_NO_KPROBE) || \
+	!defined(HK_NO_KRETPROBE)
+static __nocfi noinline void
+hk_hook_call_orig(const struct hk_hook_cfg *cfg, unsigned long orig)
+{
+	cfg->on_orig(orig, cfg->orig_arg);
+}
+
 static void hk_hook_publish_orig(const struct hk_hook_cfg *cfg,
 				 unsigned long orig)
 {
 	if (cfg->orig_out) {
 		WRITE_ONCE(*cfg->orig_out, (void *)orig);
+		/* publish the original before the hook can be enabled */
 		smp_wmb();
 	}
 	if (cfg->on_orig) {
-		cfg->on_orig(orig, cfg->orig_arg);
+		hk_hook_call_orig(cfg, orig);
+		/* finish the callback before the hook can be enabled */
 		smp_wmb();
 	}
 }
+#endif
+
+static __nocfi noinline int
+hk_hook_call_pick(const struct hk_hook_cfg *in,
+		  const struct hk_inspect_info *info, enum hk_hook_mode *chosen)
+{
+	return in->pick(info, chosen, in->pick_arg);
+}
 
 #ifndef HK_NO_KPROBE
-static int hk_hook_pin_resolve(void)
+static __nocfi noinline int
+hk_hook_call_adjust(const struct hk_hook_cfg *in, unsigned long addr,
+		    unsigned long *landed)
 {
-	if (!g_mod_get)
-		g_mod_get = (hk_mod_get_fn)hk_resolve("try_module_get");
-	if (!g_mod_put)
-		g_mod_put = (hk_mod_put_fn)hk_resolve("module_put");
-	if (!g_mod_get || !g_mod_put)
-		return -ENODATA;
-	return 0;
-}
-
-static __nocfi bool hk_hook_get_ref(void)
-{
-	if (!g_mod_get || !THIS_MODULE)
-		return false;
-	return g_mod_get(THIS_MODULE);
-}
-
-static __nocfi void hk_hook_put_ref(void)
-{
-	if (!g_mod_put || !THIS_MODULE)
-		return;
-	g_mod_put(THIS_MODULE);
+	return in->adjust(addr, in->adjust_arg, landed);
 }
 
 #ifndef HK_NO_KRETPROBE
+static int hk_hook_pin_resolve(void)
+{
+	if (!hk_resolve("unregister_kretprobe")) {
+		return -ENODATA;
+	}
+	if (!g_mod_get) {
+		g_mod_get = (hk_mod_get_fn)hk_resolve("try_module_get");
+	}
+	if (!g_mod_put) {
+		g_mod_put = (hk_mod_put_fn)hk_resolve("module_put");
+	}
+	if (!g_mod_get || !g_mod_put) {
+		return -ENODATA;
+	}
+	return 0;
+}
+
+static __nocfi noinline bool hk_hook_get_ref(void)
+{
+	if (!g_mod_get || !THIS_MODULE) {
+		return false;
+	}
+	return g_mod_get(THIS_MODULE);
+}
+
+static __nocfi noinline void hk_hook_put_ref(void)
+{
+	if (!g_mod_put || !THIS_MODULE) {
+		return;
+	}
+	g_mod_put(THIS_MODULE);
+}
+
 static int hk_hook_pin_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	(void)ri;
 	(void)regs;
-	atomic_dec(&g_hook_inflight);
 	hk_hook_put_ref();
+	/* finish the module put before publishing zero inflight calls */
+	smp_mb__before_atomic();
+	atomic_dec(&g_hook_inflight);
 	return 0;
 }
 #endif
 
 static bool hk_hook_task_enter(struct hk_hook *h)
 {
-	void *old;
+	unsigned long flags;
+	int err;
 
-	if (xa_load(&h->tasks, (unsigned long)current))
-		return false;
 	/* atomic alloc required inside kprobe breakpoint handler */
-	old = xa_store(&h->tasks, (unsigned long)current, h, GFP_ATOMIC);
-	return !xa_is_err(old);
+	xa_lock_irqsave(&h->tasks, flags);
+	err = __xa_insert(&h->tasks, (unsigned long)current, h, GFP_ATOMIC);
+	xa_unlock_irqrestore(&h->tasks, flags);
+	return err == 0;
 }
 
 static int hk_hook_kp_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct hk_hook *h = container_of(p, struct hk_hook, u.kp.kp.kp);
+#ifndef HK_NO_KRETPROBE
 	bool pinned = false;
+#endif
 
-	if (!READ_ONCE(h->live_gate))
+	if (!READ_ONCE(h->live_gate)) {
 		return 0;
-
-	if (h->pre)
-		return h->pre(p, regs);
-
-	/* pin before marking task guard so unpinned tasks never bypass permanently */
-	if (h->flags & HK_HOOK_F_PIN_MOD) {
-		if (!hk_hook_get_ref())
-			return 0;
-		pinned = true;
 	}
 
-	if (h->flags & HK_HOOK_F_CALLER_GUARD) {
-		if (within_module(hk_pac_strip(regs->regs[30]), THIS_MODULE)) {
-			if (pinned)
-				hk_hook_put_ref();
+	if (h->pre) {
+		return h->pre(p, regs);
+	}
+
+#ifndef HK_NO_KRETPROBE
+	/* pin before marking task guard so unpinned tasks never bypass permanently */
+	if (h->flags & HK_HOOK_F_PIN_MOD) {
+		if (!hk_hook_get_ref()) {
 			return 0;
+		}
+		pinned = true;
+	}
+#endif
+
+	if (h->flags & HK_HOOK_F_CALLER_GUARD) {
+		if (within_module(hk_pac_strip(regs->regs[HK_REG_LR]),
+				  THIS_MODULE)) {
+			goto out;
 		}
 	} else if (!(h->flags & HK_HOOK_F_NO_GUARD)) {
 		if (!hk_hook_task_enter(h)) {
-			if (pinned)
-				hk_hook_put_ref();
-			return 0;
+			goto out;
 		}
 	}
 
-	if (pinned)
+#ifndef HK_NO_KRETPROBE
+	if (pinned) {
 		atomic_inc(&g_hook_inflight);
+	}
+#endif
 	hk_regs_redirect(regs, READ_ONCE(h->repl));
 	return 1;
+
+out:
+#ifndef HK_NO_KRETPROBE
+	if (pinned) {
+		hk_hook_put_ref();
+	}
+#endif
+	return 0;
 }
 
+#ifndef HK_NO_KRETPROBE
 static int hk_hook_drain(void)
 {
 	unsigned int i;
 
 	for (i = 0; i < HK_HOOK_DRAIN_MS; i++) {
-		if (!atomic_read(&g_hook_inflight))
+		if (!atomic_read(&g_hook_inflight)) {
 			return 0;
+		}
 		msleep(1);
 	}
 	return -EBUSY;
 }
 #endif
+#endif
+
+bool hk_hook_enter(struct hk_hook *h)
+{
+	if (!h || h->mode != HK_HOOK_KPROBE || !h->repl || h->pre) {
+		return false;
+	}
+	if (!READ_ONCE(h->live_gate)) {
+		return false;
+	}
+	if (h->flags & (HK_HOOK_F_CALLER_GUARD | HK_HOOK_F_NO_GUARD)) {
+		return false;
+	}
+#ifndef HK_NO_KPROBE
+	return hk_hook_task_enter(h);
+#else
+	return false;
+#endif
+}
 
 void hk_hook_leave(struct hk_hook *h)
 {
-	if (!h || h->mode != HK_HOOK_KPROBE || !h->repl)
+	unsigned long flags;
+
+	if (!h || h->mode != HK_HOOK_KPROBE || !h->repl || h->pre) {
 		return;
-	if (h->flags & (HK_HOOK_F_CALLER_GUARD | HK_HOOK_F_NO_GUARD))
+	}
+	if (h->flags & (HK_HOOK_F_CALLER_GUARD | HK_HOOK_F_NO_GUARD)) {
 		return;
-	xa_erase(&h->tasks, (unsigned long)current);
+	}
+	xa_lock_irqsave(&h->tasks, flags);
+	__xa_erase(&h->tasks, (unsigned long)current);
+	xa_unlock_irqrestore(&h->tasks, flags);
 }
 
 static int hk_hook_resolve_repl(const struct hk_hook_cfg *in,
@@ -211,49 +295,47 @@ static bool hk_hook_mode_eligible(const struct hk_hook_cfg *in,
 				  const struct hk_inspect_info *info,
 				  enum hk_hook_mode mode)
 {
-	bool has_inline_fn = !!(in->repl || in->repl_name || in->stub ||
-				in->stub_name || in->decide);
-	bool has_kprobe_fn = !!(in->repl || in->repl_name || in->pre);
-	bool has_kret_fn = !!in->ret;
-
 	switch (mode) {
 	case HK_HOOK_INLINE:
 #ifdef HK_NO_INLINE
 		return false;
 #else
-		if (!has_inline_fn)
+		if (!(in->repl || in->repl_name || in->stub ||
+		      in->stub_name || in->decide)) {
 			return false;
+		}
 		if (in->mode != HK_HOOK_AUTO &&
-		    (in->pre || in->ret || in->entry))
+		    (in->pre || in->ret || in->entry)) {
 			return false;
-		if (info->route_ok && info->route.block_map)
+		}
+		if (info->route_ok && info->route.block_map &&
+		    in->write && in->write->slot == HK_SLOT_OWN) {
 			return false;
-		if (!info->inline_ok)
-			return false;
-		if ((in->repl || in->repl_name) &&
-		    !(in->flags & HK_HOOK_F_ALLOW_PAC) &&
-		    (info->entry_flags & HK_ENTRY_F_PAC))
-			return false;
-		return true;
+		}
+		return info->inline_state == HK_INLINE_PLAIN ||
+		       info->inline_state == HK_INLINE_BRANCHED;
 #endif
 	case HK_HOOK_KPROBE:
 #ifdef HK_NO_KPROBE
 		return false;
 #else
-		if (!has_kprobe_fn)
+		if (!(in->repl || in->repl_name || in->pre)) {
 			return false;
+		}
 		if (in->mode != HK_HOOK_AUTO &&
 		    (in->ret || in->entry || in->decide ||
-		     in->stub || in->stub_name))
+		     in->stub || in->stub_name)) {
 			return false;
+		}
 		return info->kp_state == HK_KPROBE_OK;
 #endif
 	case HK_HOOK_KRETPROBE:
 #ifdef HK_NO_KRETPROBE
 		return false;
 #else
-		if (!has_kret_fn)
+		if (!in->ret) {
 			return false;
+		}
 		return info->kp_state == HK_KPROBE_OK;
 #endif
 	default:
@@ -289,7 +371,7 @@ static int hk_hook_build_candidates(const struct hk_hook_cfg *in,
 		return -ENODATA;
 
 	if (in->pick) {
-		ret = in->pick(&info, &chosen, in->pick_arg);
+		ret = hk_hook_call_pick(in, &info, &chosen);
 		if (ret)
 			return ret;
 		if (chosen <= HK_HOOK_NONE || chosen >= HK_HOOK_AUTO)
@@ -331,11 +413,13 @@ static int hk_hook_build_candidates(const struct hk_hook_cfg *in,
 }
 
 static int hk_hook_prepare_inline(struct hk_hook *h,
-				  const struct hk_hook_cfg *in)
+				  const struct hk_hook_cfg *in,
+				  unsigned long addr)
 {
 #ifdef HK_NO_INLINE
 	(void)h;
 	(void)in;
+	(void)addr;
 	return -EOPNOTSUPP;
 #else
 	struct hk_inline_cfg icfg;
@@ -359,8 +443,7 @@ static int hk_hook_prepare_inline(struct hk_hook *h,
 		icfg.flags |= HK_INLINE_F_AUTO_KCFI;
 
 	icfg.sym = in->name;
-	icfg.addr = in->addr;
-	icfg.wrapper_sym = in->repl_name;
+	icfg.addr = addr;
 	icfg.wrapper_addr = (unsigned long)in->repl;
 	icfg.stub_sym = in->stub_name;
 	icfg.stub_addr = (unsigned long)in->stub;
@@ -379,7 +462,7 @@ static int hk_hook_prepare_inline(struct hk_hook *h,
 	h->landed = h->u.in.addr;
 	h->orig = h->u.in.orig;
 	hk_hook_publish_orig(in, h->orig);
-	h->state = HK_HOOK_PREPARED;
+	WRITE_ONCE(h->state, HK_HOOK_PREPARED);
 	return 0;
 #endif
 }
@@ -408,30 +491,27 @@ static int hk_hook_prepare_kprobe(struct hk_hook *h,
 		 !!(in->flags & HK_HOOK_F_NO_GUARD);
 	if (gcount > 1)
 		return -EINVAL;
-	if ((in->flags & HK_HOOK_F_PIN_MOD)) {
+	if (in->flags & HK_HOOK_F_PIN_MOD) {
+		if (!repl || in->pre) {
+			return -EINVAL;
+		}
 #ifdef HK_NO_KRETPROBE
 		return -EOPNOTSUPP;
-#else
-		int ret;
-
-		if (!repl)
-			return -EINVAL;
-		ret = hk_hook_pin_resolve();
-		if (ret)
-			return ret;
 #endif
 	}
 
 	if (in->adjust) {
-		int ret = in->adjust(addr, in->adjust_arg, &landed);
+		int ret = hk_hook_call_adjust(in, addr, &landed);
 
-		if (ret)
+		if (ret) {
 			return ret;
-		if (!hk_insn_addr_ok(landed))
+		}
+		if (!hk_insn_addr_ok(landed)) {
 			return -EINVAL;
+		}
 	}
 
-	xa_init(&h->tasks);
+	xa_init_flags(&h->tasks, XA_FLAGS_LOCK_IRQ);
 	h->mode = HK_HOOK_KPROBE;
 	h->addr = addr;
 	h->landed = landed;
@@ -442,7 +522,7 @@ static int hk_hook_prepare_kprobe(struct hk_hook *h,
 	h->adjust_arg = in->adjust_arg;
 	h->live_gate = false;
 	hk_hook_publish_orig(in, h->orig);
-	h->state = HK_HOOK_PREPARED;
+	WRITE_ONCE(h->state, HK_HOOK_PREPARED);
 	return 0;
 #endif
 }
@@ -468,7 +548,7 @@ static int hk_hook_prepare_kretprobe(struct hk_hook *h,
 	h->kp_data_size = in->data_size;
 	h->kp_maxactive = in->maxactive;
 	hk_hook_publish_orig(in, h->orig);
-	h->state = HK_HOOK_PREPARED;
+	WRITE_ONCE(h->state, HK_HOOK_PREPARED);
 	return 0;
 #endif
 }
@@ -478,7 +558,7 @@ static int hk_hook_prepare_mode(struct hk_hook *h, const struct hk_hook_cfg *in,
 				unsigned long repl)
 {
 	if (mode == HK_HOOK_INLINE)
-		return hk_hook_prepare_inline(h, in);
+		return hk_hook_prepare_inline(h, in, addr);
 	if (mode == HK_HOOK_KPROBE)
 		return hk_hook_prepare_kprobe(h, in, addr, repl);
 	if (mode == HK_HOOK_KRETPROBE)
@@ -486,88 +566,158 @@ static int hk_hook_prepare_mode(struct hk_hook *h, const struct hk_hook_cfg *in,
 	return -EINVAL;
 }
 
-int hk_hook_prepare(struct hk_hook *h, const struct hk_hook_cfg *cfg)
+static int hk_hook_resolve_cfg(const struct hk_hook_cfg *cfg,
+			       struct hk_hook_cfg *in,
+			       enum hk_hook_mode *cands,
+			       unsigned int *n_out,
+			       unsigned long *addr_out,
+			       unsigned long *repl_out,
+			       int *stub_ret_out,
+			       int *pin_ret_out)
 {
-	struct hk_hook_cfg in;
-	enum hk_hook_mode cands[4];
-	unsigned int n = 0;
+	unsigned long addr;
+	unsigned long repl;
+#ifndef HK_NO_INLINE
+	unsigned long stub;
+#endif
+#if !defined(HK_NO_INLINE) || \
+	(!defined(HK_NO_KPROBE) && !defined(HK_NO_KRETPROBE))
 	unsigned int i;
-	unsigned long addr = 0;
-	unsigned long repl = 0;
+#endif
+#ifndef HK_NO_INLINE
+	bool wants_inline = false;
+#endif
+	int stub_ret = 0;
+	int pin_ret = 0;
 	int ret;
 
-	if (!h || !cfg)
+	if (!cfg) {
 		return -EINVAL;
-	if (h->state != HK_HOOK_IDLE)
-		return -EALREADY;
-
-	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
-	if (ret)
-		return ret;
-	if (!in.name && !in.addr)
-		return -EINVAL;
-	if (in.mode == HK_HOOK_NONE)
-		in.mode = HK_HOOK_AUTO;
-	if (in.mode < HK_HOOK_INLINE || in.mode > HK_HOOK_AUTO)
-		return -EINVAL;
-
-	if (in.addr) {
-		if (!hk_insn_addr_ok(in.addr))
-			return -EINVAL;
-		addr = in.addr;
-	} else {
-		addr = hk_resolve(in.name);
-		if (!addr)
-			return -ENODATA;
 	}
-
-	ret = hk_hook_resolve_repl(&in, &repl);
-	if (ret)
-		return ret;
-
-	ret = hk_hook_build_candidates(&in, cands, &n);
-	if (ret)
-		return ret;
-
-	ret = -EOPNOTSUPP;
-	for (i = 0; i < n; i++) {
-		memset(h, 0, sizeof(*h));
-		h->flags = in.flags;
-		h->name = in.name;
-		h->repl = repl;
-		h->orig_out = in.orig_out;
-		h->on_orig = in.on_orig;
-		h->orig_arg = in.orig_arg;
-		ret = hk_hook_prepare_mode(h, &in, cands[i], addr, repl);
-		if (!ret)
-			break;
-		if (!(in.flags & HK_HOOK_F_FALLBACK) && in.mode != HK_HOOK_AUTO)
-			break;
-	}
+	ret = hk_struct_in(in, sizeof(*in), cfg, cfg->size, sizeof(u32));
 	if (ret) {
-		memset(h, 0, sizeof(*h));
+		return ret;
+	}
+	if (!in->name && !in->addr) {
+		return -EINVAL;
+	}
+	if (in->mode == HK_HOOK_NONE) {
+		in->mode = HK_HOOK_AUTO;
+	}
+	if (in->mode < HK_HOOK_INLINE || in->mode > HK_HOOK_AUTO) {
+		return -EINVAL;
+	}
+
+	if (in->addr) {
+		if (!hk_insn_addr_ok(in->addr)) {
+			return -EINVAL;
+		}
+		addr = in->addr;
+	} else {
+		addr = hk_resolve(in->name);
+		if (!addr) {
+			return -ENODATA;
+		}
+	}
+
+	ret = hk_hook_resolve_repl(in, &repl);
+	if (ret) {
+		return ret;
+	}
+	ret = hk_hook_build_candidates(in, cands, n_out);
+	if (ret) {
 		return ret;
 	}
 
-	hk_hook_ensure_exit();
-	hk_hook_track(h);
+#ifndef HK_NO_INLINE
+	for (i = 0; i < *n_out; i++) {
+		if (cands[i] == HK_HOOK_INLINE) {
+			wants_inline = true;
+			break;
+		}
+	}
+	if (wants_inline && !in->stub && in->stub_name &&
+	    !(in->repl || in->repl_name || in->decide) &&
+	    !(in->mode != HK_HOOK_AUTO &&
+	      (in->pre || in->ret || in->entry))) {
+		stub = hk_resolve(in->stub_name);
+		if (stub && hk_insn_addr_ok(stub)) {
+			in->stub = (void *)stub;
+			in->stub_name = NULL;
+		} else {
+			stub_ret = -ENODATA;
+		}
+	}
+#endif
+
+#ifndef HK_NO_KPROBE
+#ifndef HK_NO_KRETPROBE
+	if (in->flags & HK_HOOK_F_PIN_MOD) {
+		for (i = 0; i < *n_out; i++) {
+			if (cands[i] != HK_HOOK_KPROBE) {
+				continue;
+			}
+			pin_ret = hk_hook_pin_resolve();
+			break;
+		}
+	}
+#endif
+#endif
+
+	in->addr = addr;
+	if (repl) {
+		in->repl = (void *)repl;
+		in->repl_name = NULL;
+	}
+	*addr_out = addr;
+	*repl_out = repl;
+	*stub_ret_out = stub_ret;
+	*pin_ret_out = pin_ret;
 	return 0;
 }
 
-int hk_hook_enable(struct hk_hook *h)
+static int hk_hook_prepare_cand(struct hk_hook *h,
+				const struct hk_hook_cfg *in,
+				enum hk_hook_mode cand, unsigned long addr,
+				unsigned long repl, int stub_ret, int pin_ret)
+{
+	memset(h, 0, sizeof(*h));
+	h->flags = in->flags;
+	h->name = in->name;
+	h->repl = repl;
+	h->orig_out = in->orig_out;
+	h->on_orig = in->on_orig;
+	h->orig_arg = in->orig_arg;
+	if (cand == HK_HOOK_INLINE && stub_ret) {
+		return stub_ret;
+	}
+	if (cand == HK_HOOK_KPROBE && (in->flags & HK_HOOK_F_PIN_MOD) &&
+	    pin_ret) {
+		return pin_ret;
+	}
+	return hk_hook_prepare_mode(h, in, cand, addr, repl);
+}
+
+static int hk_hook_enable_locked(struct hk_hook *h)
 {
 	int ret = -EINVAL;
 
-	if (!h)
+	if (!h) {
 		return -EINVAL;
-	if (h->state == HK_HOOK_LIVE)
+	}
+	if (h->state == HK_HOOK_LIVE) {
 		return 0;
-	if (h->state != HK_HOOK_PREPARED && h->state != HK_HOOK_DISABLED)
+	}
+	if (h->state != HK_HOOK_PREPARED && h->state != HK_HOOK_DISABLED) {
 		return -EINVAL;
+	}
 
 	if (h->mode == HK_HOOK_INLINE) {
 #ifndef HK_NO_INLINE
 		ret = hk_inline_enable(&h->u.in);
+		if (ret && h->u.in.pending) {
+			WRITE_ONCE(h->state, HK_HOOK_PENDING);
+		}
 #else
 		ret = -EOPNOTSUPP;
 #endif
@@ -579,8 +729,9 @@ int hk_hook_enable(struct hk_hook *h)
 		if (h->flags & HK_HOOK_F_PIN_MOD) {
 			ret = hk_kretprobe_install_at(&h->u.kp.retp, h->repl,
 						      hk_hook_pin_ret);
-			if (ret)
+			if (ret) {
 				return ret;
+			}
 		}
 #endif
 		/* arm gate before kprobe registration so immediate hits redirect */
@@ -593,8 +744,14 @@ int hk_hook_enable(struct hk_hook *h)
 		if (ret) {
 			WRITE_ONCE(h->live_gate, false);
 #ifndef HK_NO_KRETPROBE
-			if (h->flags & HK_HOOK_F_PIN_MOD)
-				hk_kretprobe_remove(&h->u.kp.retp);
+			if (h->flags & HK_HOOK_F_PIN_MOD) {
+				int rret;
+
+				rret = hk_kretprobe_remove(&h->u.kp.retp);
+				if (rret) {
+					WRITE_ONCE(h->state, HK_HOOK_PENDING);
+				}
+			}
 #endif
 		}
 #endif
@@ -609,81 +766,124 @@ int hk_hook_enable(struct hk_hook *h)
 		ret = -EOPNOTSUPP;
 #endif
 	}
-	if (!ret)
-		h->state = HK_HOOK_LIVE;
+	if (!ret) {
+		WRITE_ONCE(h->state, HK_HOOK_LIVE);
+	}
+	return ret;
+}
+
+static int hk_hook_setup_locked(struct hk_hook *h,
+				const struct hk_hook_cfg *in,
+				const enum hk_hook_mode *cands,
+				unsigned int n, unsigned long addr,
+				unsigned long repl, int stub_ret,
+				int pin_ret, bool enable)
+{
+	void *prev_orig = NULL;
+	unsigned int i;
+	int ret = -EOPNOTSUPP;
+
+	hk_hook_ensure_exit();
+	if (enable && in->orig_out) {
+		prev_orig = READ_ONCE(*in->orig_out);
+	}
+	for (i = 0; i < n; i++) {
+		ret = hk_hook_prepare_cand(h, in, cands[i], addr, repl,
+					   stub_ret, pin_ret);
+		if (!ret) {
+			if (!enable) {
+				break;
+			}
+			hk_hook_track(h);
+			ret = hk_hook_enable_locked(h);
+			if (!ret) {
+				return 0;
+			}
+			if (READ_ONCE(h->state) == HK_HOOK_PENDING) {
+				break;
+			}
+			hk_hook_free_locked(h);
+		}
+		if (in->mode != HK_HOOK_AUTO &&
+		    !(in->flags & HK_HOOK_F_FALLBACK)) {
+			break;
+		}
+	}
+	if (!enable) {
+		if (ret) {
+			memset(h, 0, sizeof(*h));
+			return ret;
+		}
+		hk_hook_track(h);
+		return 0;
+	}
+	if (READ_ONCE(h->state) == HK_HOOK_PENDING) {
+		return ret;
+	}
+	if (in->orig_out) {
+		WRITE_ONCE(*in->orig_out, prev_orig);
+		/* publish the restored original */
+		smp_wmb();
+	}
+	return ret;
+}
+
+static int hk_hook_setup(struct hk_hook *h, const struct hk_hook_cfg *cfg,
+			 bool enable)
+{
+	struct hk_hook_cfg in;
+	enum hk_hook_mode cands[HK_HOOK_MAX_CANDS];
+	unsigned int n;
+	unsigned long addr;
+	unsigned long repl;
+	int stub_ret;
+	int pin_ret;
+	int ret;
+
+	if (!h || !cfg) {
+		return -EINVAL;
+	}
+	if (READ_ONCE(h->state) != HK_HOOK_IDLE) {
+		return -EALREADY;
+	}
+	ret = hk_hook_resolve_cfg(cfg, &in, cands, &n, &addr, &repl,
+				  &stub_ret, &pin_ret);
+	if (ret) {
+		return ret;
+	}
+
+	mutex_lock(&g_hook_ctl_lock);
+	if (READ_ONCE(h->state) != HK_HOOK_IDLE) {
+		ret = -EALREADY;
+	} else {
+		ret = hk_hook_setup_locked(h, &in, cands, n, addr, repl,
+					   stub_ret, pin_ret, enable);
+	}
+	mutex_unlock(&g_hook_ctl_lock);
+	return ret;
+}
+
+int hk_hook_prepare(struct hk_hook *h, const struct hk_hook_cfg *cfg)
+{
+	return hk_hook_setup(h, cfg, false);
+}
+
+int hk_hook_enable(struct hk_hook *h)
+{
+	int ret;
+
+	mutex_lock(&g_hook_ctl_lock);
+	ret = hk_hook_enable_locked(h);
+	mutex_unlock(&g_hook_ctl_lock);
 	return ret;
 }
 
 int hk_hook_install(struct hk_hook *h, const struct hk_hook_cfg *cfg)
 {
-	struct hk_hook_cfg in;
-	enum hk_hook_mode cands[4];
-	unsigned int n = 0;
-	unsigned int i;
-	unsigned long addr = 0;
-	unsigned long repl = 0;
-	int ret;
-
-	if (!h || !cfg)
-		return -EINVAL;
-	if (h->state != HK_HOOK_IDLE)
-		return -EALREADY;
-
-	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
-	if (ret)
-		return ret;
-	if (!in.name && !in.addr)
-		return -EINVAL;
-	if (in.mode == HK_HOOK_NONE)
-		in.mode = HK_HOOK_AUTO;
-	if (in.mode < HK_HOOK_INLINE || in.mode > HK_HOOK_AUTO)
-		return -EINVAL;
-
-	if (in.addr) {
-		if (!hk_insn_addr_ok(in.addr))
-			return -EINVAL;
-		addr = in.addr;
-	} else {
-		addr = hk_resolve(in.name);
-		if (!addr)
-			return -ENODATA;
-	}
-	ret = hk_hook_resolve_repl(&in, &repl);
-	if (ret)
-		return ret;
-
-	ret = hk_hook_build_candidates(&in, cands, &n);
-	if (ret)
-		return ret;
-
-	hk_hook_ensure_exit();
-
-	ret = -EOPNOTSUPP;
-	for (i = 0; i < n; i++) {
-		memset(h, 0, sizeof(*h));
-		h->flags = in.flags;
-		h->name = in.name;
-		h->repl = repl;
-		h->orig_out = in.orig_out;
-		h->on_orig = in.on_orig;
-		h->orig_arg = in.orig_arg;
-
-		ret = hk_hook_prepare_mode(h, &in, cands[i], addr, repl);
-		if (!ret) {
-			hk_hook_track(h);
-			ret = hk_hook_enable(h);
-			if (!ret)
-				return 0;
-			hk_hook_free(h);
-		}
-		if (in.mode != HK_HOOK_AUTO &&
-		    !(in.flags & HK_HOOK_F_FALLBACK))
-			break;
-	}
-	return ret;
+	return hk_hook_setup(h, cfg, true);
 }
 
-int hk_hook_disable(struct hk_hook *h)
+static int hk_hook_disable_locked(struct hk_hook *h)
 {
 	int ret = 0;
 
@@ -708,8 +908,9 @@ int hk_hook_disable(struct hk_hook *h)
 		if (!ret && (h->flags & HK_HOOK_F_PIN_MOD)) {
 			/* unregister completion kretprobe only after inflight puts finish */
 			ret = hk_hook_drain();
-			if (!ret)
+			if (!ret) {
 				ret = hk_kretprobe_remove(&h->u.kp.retp);
+			}
 		}
 #endif
 #else
@@ -724,54 +925,100 @@ int hk_hook_disable(struct hk_hook *h)
 	}
 
 	if (ret) {
-		h->state = HK_HOOK_PENDING;
+		WRITE_ONCE(h->state, HK_HOOK_PENDING);
 		return ret;
 	}
-	h->state = HK_HOOK_DISABLED;
+	WRITE_ONCE(h->state, HK_HOOK_DISABLED);
 	return 0;
 }
 
-int hk_hook_free(struct hk_hook *h)
+int hk_hook_disable(struct hk_hook *h)
 {
-	if (!h)
+	int ret;
+
+	mutex_lock(&g_hook_ctl_lock);
+	ret = hk_hook_disable_locked(h);
+	mutex_unlock(&g_hook_ctl_lock);
+	return ret;
+}
+
+static int hk_hook_free_locked(struct hk_hook *h)
+{
+	if (!h) {
 		return -EINVAL;
-	if (h->state == HK_HOOK_LIVE) {
+	}
+	if (h->state == HK_HOOK_LIVE || h->state == HK_HOOK_PENDING) {
 		hk_notice(HK_NOTICE_FREE_BEFORE_DISABLE,
 			  h->name ? h->name : "unnamed hook");
 		return -EBUSY;
 	}
-	if (h->state == HK_HOOK_IDLE)
+	if (h->state == HK_HOOK_IDLE) {
 		return 0;
+	}
 
 	if (h->mode == HK_HOOK_INLINE) {
 #ifndef HK_NO_INLINE
-		hk_inline_free(&h->u.in);
+		if (h->u.in.pending) {
+			int ret;
+
+			ret = hk_inline_remove(&h->u.in);
+			if (ret) {
+				WRITE_ONCE(h->state, HK_HOOK_PENDING);
+				return ret;
+			}
+		} else {
+			hk_inline_free(&h->u.in);
+		}
 #endif
 	} else if (h->mode == HK_HOOK_KPROBE) {
 #ifndef HK_NO_KPROBE
-		if (!(h->flags & HK_HOOK_F_PIN_MOD))
+		if (!(h->flags & HK_HOOK_F_PIN_MOD)) {
 			hk_wait_tasks_rcu();
+		}
 		xa_destroy(&h->tasks);
 #endif
 	}
 
 	hk_hook_untrack(h);
-	h->state = HK_HOOK_IDLE;
+	WRITE_ONCE(h->state, HK_HOOK_IDLE);
 	return 0;
+}
+
+int hk_hook_free(struct hk_hook *h)
+{
+	int ret;
+
+	mutex_lock(&g_hook_ctl_lock);
+	ret = hk_hook_free_locked(h);
+	mutex_unlock(&g_hook_ctl_lock);
+	return ret;
+}
+
+static int hk_hook_remove_locked(struct hk_hook *h)
+{
+	int ret;
+
+	if (!h) {
+		return -EINVAL;
+	}
+	if (h->state == HK_HOOK_IDLE) {
+		return 0;
+	}
+	ret = hk_hook_disable_locked(h);
+	if (ret) {
+		return ret;
+	}
+	return hk_hook_free_locked(h);
 }
 
 int hk_hook_remove(struct hk_hook *h)
 {
 	int ret;
 
-	if (!h)
-		return -EINVAL;
-	if (h->state == HK_HOOK_IDLE)
-		return 0;
-	ret = hk_hook_disable(h);
-	if (ret)
-		return ret;
-	return hk_hook_free(h);
+	mutex_lock(&g_hook_ctl_lock);
+	ret = hk_hook_remove_locked(h);
+	mutex_unlock(&g_hook_ctl_lock);
+	return ret;
 }
 
 unsigned int hk_hook_pending(void)
@@ -781,8 +1028,11 @@ unsigned int hk_hook_pending(void)
 
 	mutex_lock(&g_hook_lock);
 	list_for_each_entry(h, &g_hooks, track_list) {
-		if (h->state == HK_HOOK_LIVE || h->state == HK_HOOK_PENDING)
+		enum hk_hook_state state = READ_ONCE(h->state);
+
+		if (state == HK_HOOK_LIVE || state == HK_HOOK_PENDING) {
 			count++;
+		}
 	}
 	mutex_unlock(&g_hook_lock);
 	return count;
@@ -797,22 +1047,10 @@ static void hk_hook_exit(void)
 {
 	struct hk_hook *h;
 	struct hk_hook *tmp;
-	LIST_HEAD(work);
 
-	mutex_lock(&g_hook_lock);
-	list_splice_init(&g_hooks, &work);
-	mutex_unlock(&g_hook_lock);
-
-	list_for_each_entry_safe(h, tmp, &work, track_list) {
-		list_del(&h->track_list);
-		h->tracked = false;
-		if (!hk_hook_remove(h))
-			continue;
-		mutex_lock(&g_hook_lock);
-		if (!h->tracked) {
-			list_add_tail(&h->track_list, &g_hooks);
-			h->tracked = true;
-		}
-		mutex_unlock(&g_hook_lock);
+	mutex_lock(&g_hook_ctl_lock);
+	list_for_each_entry_safe(h, tmp, &g_hooks, track_list) {
+		(void)hk_hook_remove_locked(h);
 	}
+	mutex_unlock(&g_hook_ctl_lock);
 }

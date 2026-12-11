@@ -70,8 +70,10 @@ struct hk_hook_cfg {
 	void (*on_orig)(unsigned long orig, void *arg);
 	void *orig_arg;
 
+#define HK_HOOK_MAX_CANDS	4
+
 	enum hk_hook_mode mode;
-	enum hk_hook_mode order[4];
+	enum hk_hook_mode order[HK_HOOK_MAX_CANDS];
 	hk_hook_pick_fn pick;
 	void *pick_arg;
 
@@ -132,6 +134,7 @@ int hk_hook_disable(struct hk_hook *h);
 int hk_hook_free(struct hk_hook *h);
 int hk_hook_install(struct hk_hook *h, const struct hk_hook_cfg *cfg);
 int hk_hook_remove(struct hk_hook *h);
+bool hk_hook_enter(struct hk_hook *h);
 void hk_hook_leave(struct hk_hook *h);
 unsigned int hk_hook_pending(void);
 unsigned int hk_hook_inflight(void);

@@ -6,6 +6,8 @@
 #include <linux/errno.h>
 #include <linux/kprobes.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -19,12 +21,12 @@
 
 static LIST_HEAD(g_signal_rules);
 static DEFINE_SPINLOCK(g_signal_lock);
+static DEFINE_MUTEX(g_signal_ctl_lock);
 
 static struct hk_kprobe g_signal_kp;
 static bool g_signal_armed;
 static unsigned int g_signal_sig_arg;
-static unsigned int g_signal_regs_arg = 3;
-static const char *g_signal_sym = "setup_rt_frame";
+static unsigned int g_signal_regs_arg = HK_SIGNAL_DEFAULT_REGS_ARG;
 static bool g_signal_exit_reg;
 
 static struct hk_exit_ops g_signal_exit_ops = {
@@ -50,8 +52,6 @@ int hk_signal_add(struct hk_signal_rule *rule,
 
 	if (!rule || !cfg)
 		return -EINVAL;
-	if (rule->active)
-		return -EALREADY;
 
 	ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
 	if (ret)
@@ -64,6 +64,10 @@ int hk_signal_add(struct hk_signal_rule *rule,
 	hk_signal_ensure_exit();
 
 	spin_lock_irqsave(&g_signal_lock, flags);
+	if (rule->active) {
+		spin_unlock_irqrestore(&g_signal_lock, flags);
+		return -EALREADY;
+	}
 	list_for_each_entry(ent, &g_signal_rules, list) {
 		if (ent == rule) {
 			spin_unlock_irqrestore(&g_signal_lock, flags);
@@ -130,13 +134,18 @@ static int hk_signal_pre(struct kprobe *p, struct pt_regs *regs)
 
 	(void)p;
 	/* setup_rt_frame passes interrupted user pt_regs in caller arg slot */
-	user = (struct pt_regs *)hk_regs_arg(regs, g_signal_regs_arg);
-	if (!user || !hk_addr_valid((unsigned long)user))
+	user = (struct pt_regs *)hk_regs_arg(regs,
+					    READ_ONCE(g_signal_regs_arg));
+	if (!user || !hk_addr_valid((unsigned long)user)) {
 		return 0;
-	pc = hk_regs_ip(user);
-	signal = (int)hk_regs_arg(regs, g_signal_sig_arg);
+	}
+	if (copy_from_kernel_nofault(&pc, &user->pc, sizeof(pc))) {
+		return 0;
+	}
+	signal = (int)hk_regs_arg(regs, READ_ONCE(g_signal_sig_arg));
 
 	/* collect matching callbacks under lock so handlers may unregister unlocked */
+	rcu_read_lock();
 	spin_lock_irqsave(&g_signal_lock, flags);
 	list_for_each_entry(ent, &g_signal_rules, list) {
 		if (pc < ent->start || pc >= ent->end)
@@ -161,6 +170,7 @@ static int hk_signal_pre(struct kprobe *p, struct pt_regs *regs)
 		ctx.priv = fire[i].priv;
 		fire[i].fn(&ctx);
 	}
+	rcu_read_unlock();
 	return 0;
 }
 
@@ -179,7 +189,7 @@ int hk_signal_inspect(const char *sym, unsigned long addr,
 
 	memset(&tmp, 0, sizeof(tmp));
 	tmp.size = min_t(u32, out_sz, sizeof(tmp));
-	tmp.armed = g_signal_armed;
+	tmp.armed = READ_ONCE(g_signal_armed);
 
 	if (!addr)
 		addr = hk_resolve(target_sym);
@@ -201,25 +211,36 @@ int hk_signal_install(const struct hk_signal_cfg *cfg)
 	struct hk_signal_cfg in;
 	struct hk_signal_info info;
 	const char *sym;
+	unsigned int old_sig_arg;
+	unsigned int old_regs_arg;
 	int ret;
 
-	if (g_signal_armed)
-		return 0;
+	mutex_lock(&g_signal_ctl_lock);
+	if (READ_ONCE(g_signal_armed)) {
+		ret = 0;
+		goto out_unlock;
+	}
 
 	memset(&in, 0, sizeof(in));
 	in.size = sizeof(in);
 	if (cfg) {
 		ret = hk_struct_in(&in, sizeof(in), cfg, cfg->size, sizeof(u32));
-		if (ret)
-			return ret;
+		if (ret) {
+			goto out_unlock;
+		}
 	}
-	if (in.sig_arg >= 8 || (in.regs_arg_set && in.regs_arg >= 8))
-		return -EINVAL;
+	if (in.sig_arg >= HK_SIGNAL_MAX_ARG ||
+	    (in.regs_arg_set && in.regs_arg >= HK_SIGNAL_MAX_ARG)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
 
 	sym = in.target_sym ? in.target_sym : "setup_rt_frame";
-	g_signal_sym = sym;
-	g_signal_sig_arg = in.sig_arg;
-	g_signal_regs_arg = in.regs_arg_set ? in.regs_arg : 3;
+	old_sig_arg = READ_ONCE(g_signal_sig_arg);
+	old_regs_arg = READ_ONCE(g_signal_regs_arg);
+	WRITE_ONCE(g_signal_sig_arg, in.sig_arg);
+	WRITE_ONCE(g_signal_regs_arg,
+		   in.regs_arg_set ? in.regs_arg : HK_SIGNAL_DEFAULT_REGS_ARG);
 
 	memset(&info, 0, sizeof(info));
 	info.size = sizeof(info);
@@ -242,30 +263,39 @@ int hk_signal_install(const struct hk_signal_cfg *cfg)
 	else
 		ret = hk_kprobe_install(&g_signal_kp, sym, hk_signal_pre);
 	if (ret) {
+		WRITE_ONCE(g_signal_sig_arg, old_sig_arg);
+		WRITE_ONCE(g_signal_regs_arg, old_regs_arg);
 		hk_log(HK_LOG_WARN, "signal probe refused %d\n", ret);
-		return ret;
+		goto out_unlock;
 	}
 
 	hk_signal_ensure_exit();
-	g_signal_armed = true;
-	return 0;
+	WRITE_ONCE(g_signal_armed, true);
+out_unlock:
+	mutex_unlock(&g_signal_ctl_lock);
+	return ret;
 }
 
 int hk_signal_uninstall(void)
 {
-	int ret;
+	int ret = 0;
 
-	if (!g_signal_armed)
-		return 0;
+	mutex_lock(&g_signal_ctl_lock);
+	if (!READ_ONCE(g_signal_armed)) {
+		goto out_unlock;
+	}
 	ret = hk_kprobe_remove(&g_signal_kp);
-	if (!ret)
-		g_signal_armed = false;
+	if (!ret) {
+		WRITE_ONCE(g_signal_armed, false);
+	}
+out_unlock:
+	mutex_unlock(&g_signal_ctl_lock);
 	return ret;
 }
 
 unsigned int hk_signal_pending(void)
 {
-	return g_signal_armed ? 1U : 0U;
+	return READ_ONCE(g_signal_armed) ? 1U : 0U;
 }
 
 void hk_signal_exit(void)

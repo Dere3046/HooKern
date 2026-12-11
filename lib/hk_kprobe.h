@@ -10,6 +10,7 @@
 #include <linux/types.h>
 
 #include "hk.h"
+#include "hk_insn.h"
 
 struct hk_kprobe {
 	struct kprobe kp;	/* kp.addr is where the probe landed */
@@ -148,12 +149,15 @@ static inline void hk_kprobe_probe_gates(unsigned long addr, const char *sym,
 {
 	(void)addr;
 	(void)sym;
-	if (gates_out)
+	if (gates_out) {
 		*gates_out = 0;
-	if (state_out)
+	}
+	if (state_out) {
 		*state_out = HK_KPROBE_UNSUPPORTED;
-	if (reason_out)
+	}
+	if (reason_out) {
 		*reason_out = "kprobe disabled";
+	}
 }
 #else
 void hk_kprobe_probe_gates(unsigned long addr, const char *sym,
@@ -175,16 +179,18 @@ int hk_kprobe_check_at(unsigned long addr, struct hk_kprobe_report *out);
 static inline unsigned long hk_regs_arg(const struct pt_regs *regs,
 					unsigned int n)
 {
-	if (n >= 8)
+	if (n >= HK_REGS_MAX_ARGS) {
 		return 0;
+	}
 	return regs->regs[n];
 }
 
 static inline void hk_regs_set_arg(struct pt_regs *regs, unsigned int n,
 				   unsigned long v)
 {
-	if (n < 8)
+	if (n < HK_REGS_MAX_ARGS) {
 		regs->regs[n] = v;
+	}
 }
 
 static inline unsigned long hk_regs_ret(const struct pt_regs *regs)
@@ -204,7 +210,7 @@ static inline unsigned long hk_regs_ip(const struct pt_regs *regs)
 
 static inline unsigned long hk_regs_lr(const struct pt_regs *regs)
 {
-	return regs->regs[30];
+	return regs->regs[HK_REG_LR];
 }
 
 /*
@@ -214,30 +220,36 @@ static inline unsigned long hk_regs_lr(const struct pt_regs *regs)
  */
 static inline bool hk_insn_is_frame(u32 insn)
 {
-	switch (insn & 0xFFC00000u) {
-	case 0xA9800000u:	/* stp pre index */
-	case 0xA9000000u:	/* stp offset */
-	case 0xA8800000u:	/* stp post index */
-	case 0x29800000u:	/* stp 32 pre index */
-	case 0x29000000u:	/* stp 32 offset */
-	case 0x28800000u:	/* stp 32 post index */
-		if ((insn & 0x3E0u) == 0x3E0u)
+	switch (insn & HK_INSN_FRAME_OP_MASK) {
+	case HK_INSN_STP_64_PRE:
+	case HK_INSN_STP_64_OFF:
+	case HK_INSN_STP_64_POST:
+	case HK_INSN_STP_32_PRE:
+	case HK_INSN_STP_32_OFF:
+	case HK_INSN_STP_32_POST:
+		if ((insn & HK_INSN_FRAME_RN_SP_MASK) ==
+		    HK_INSN_FRAME_RN_SP_MASK) {
 			return true;
+		}
 		break;
 	}
-	if ((insn & 0xFFC00000u) == 0xF8000000u ||
-	    (insn & 0xFFC00000u) == 0xF9000000u ||
-	    (insn & 0xFFC00000u) == 0xB8000000u ||
-	    (insn & 0xFFC00000u) == 0xB9000000u) {
-		if ((insn & 0x3E0u) == 0x3E0u)
+	if ((insn & HK_INSN_FRAME_OP_MASK) == HK_INSN_STR_64_UOFF ||
+	    (insn & HK_INSN_FRAME_OP_MASK) == HK_INSN_STR_64_IMM ||
+	    (insn & HK_INSN_FRAME_OP_MASK) == HK_INSN_STR_32_UOFF ||
+	    (insn & HK_INSN_FRAME_OP_MASK) == HK_INSN_STR_32_IMM) {
+		if ((insn & HK_INSN_FRAME_RN_SP_MASK) ==
+		    HK_INSN_FRAME_RN_SP_MASK) {
 			return true;
+		}
 	}
-	if ((insn & 0xFFC003FFu) == 0xD10003FFu ||
-	    (insn & 0xFFC003FFu) == 0xD14003FFu ||
-	    (insn & 0xFFC003FFu) == 0x910003FFu ||
-	    (insn & 0xFFC003FFu) == 0x914003FFu)
+	if ((insn & HK_INSN_FRAME_SP_MASK) == HK_INSN_SUB_64_SP ||
+	    (insn & HK_INSN_FRAME_SP_MASK) == HK_INSN_SUB_64_SP_SH ||
+	    (insn & HK_INSN_FRAME_SP_MASK) == HK_INSN_ADD_64_SP ||
+	    (insn & HK_INSN_FRAME_SP_MASK) == HK_INSN_ADD_64_SP_SH) {
 		return true;
-	return insn == 0x910003FDu || insn == 0x910003BFu;
+	}
+	return (insn & HK_INSN_FRAME_SP_MASK) == HK_INSN_ADD_FP_SP_VAL ||
+	       insn == HK_INSN_MOV_FP_SP;
 }
 
 /*
@@ -250,11 +262,13 @@ static inline bool hk_insn_is_frame(u32 insn)
  */
 static inline int hk_regs_skip(struct kprobe *p, struct pt_regs *regs)
 {
-	if (!p)
+	if (!p) {
 		return -EINVAL;
+	}
 	if (hk_insn_is_pad((u32)p->opcode) ||
-	    hk_insn_is_frame((u32)p->opcode))
+	    hk_insn_is_frame((u32)p->opcode)) {
 		return -EOPNOTSUPP;
+	}
 	regs->pc += 4;
 	return 0;
 }
@@ -274,8 +288,8 @@ static inline int hk_regs_skip(struct kprobe *p, struct pt_regs *regs)
  */
 static inline void hk_regs_return(struct pt_regs *regs)
 {
-	regs->regs[30] = hk_pac_strip(regs->regs[30]);
-	regs->pc = regs->regs[30];
+	regs->regs[HK_REG_LR] = hk_pac_strip(regs->regs[HK_REG_LR]);
+	regs->pc = regs->regs[HK_REG_LR];
 }
 
 /*
@@ -295,7 +309,7 @@ static inline void hk_regs_return(struct pt_regs *regs)
  */
 static inline void hk_regs_redirect(struct pt_regs *regs, unsigned long fn)
 {
-	regs->regs[30] = hk_pac_strip(regs->regs[30]);
+	regs->regs[HK_REG_LR] = hk_pac_strip(regs->regs[HK_REG_LR]);
 	regs->pc = fn;
 }
 #endif
