@@ -29,6 +29,8 @@ struct hk_env {
 	void *addr_arg;
 };
 
+#define HK_ENV_F_LM_DIRECT	(1U << 0)
+
 #define HK_ENV_INIT { .size = sizeof(struct hk_env) }
 
 static inline bool hk_ker_addr_ok(unsigned long v)
@@ -103,6 +105,7 @@ int hk_env_init(const struct hk_env *env);
 void hk_env_exit(void);
 void hk_env_wait_exit(void);
 unsigned int hk_env_pending(void);
+u32 hk_env_flags(void);
 unsigned long hk_resolve(const char *name);
 unsigned long hk_resolve_next(unsigned long addr);
 void hk_log(enum hk_log_level level, const char *fmt, ...)

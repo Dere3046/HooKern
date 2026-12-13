@@ -139,6 +139,8 @@ static __nocfi noinline int call_nofault_write(void *dst, const void *src,
 static unsigned long (*g_vmalloc_to_pfn_fn)(const void *addr);
 static unsigned long g_kimage_voffset;
 static bool g_kimage_voffset_read;
+static unsigned long g_memstart_addr;
+static bool g_memstart_read;
 
 
 /*
@@ -247,11 +249,13 @@ void hk_patch_init(void)
 	g_stext_read = false;
 	g_image_read = false;
 	g_kimage_voffset_read = false;
+	g_memstart_read = false;
 	g_stext = 0;
 	g_etext = 0;
 	g_image_start = 0;
 	g_image_end = 0;
 	g_kimage_voffset = 0;
+	g_memstart_addr = 0;
 	g_clean_inval = NULL;
 	g_clean_inval_has_icache = false;
 
@@ -521,13 +525,57 @@ static bool hk_kernel_image_addr(unsigned long addr)
 	return g_image_start && addr >= g_image_start && addr < g_image_end;
 }
 
-static __nocfi noinline int hk_translate(unsigned long addr, unsigned long *out)
+static __nocfi noinline int hk_read_u64_sym(const char *name, bool *cached,
+					    unsigned long *cache,
+					    const char *what)
 {
 	unsigned long fn;
+	unsigned long val;
+
+	if (*cached) {
+		return 0;
+	}
+	fn = hk_resolve(name);
+	if (!fn || !hk_addr_valid(fn)) {
+		hk_log(HK_LOG_WARN, "%s not found, %s cannot be translated\n",
+		       name, what);
+		return -ENOENT;
+	}
+	if (copy_from_kernel_nofault(&val, (void *)fn, sizeof(val))) {
+		hk_log(HK_LOG_WARN, "%s unreadable\n", name);
+		return -EFAULT;
+	}
+	*cache = val;
+	*cached = true;
+	return 0;
+}
+
+static __nocfi noinline int hk_translate_lm(unsigned long addr,
+					    unsigned long *out)
+{
+	int ret;
+
+	ret = hk_read_u64_sym("memstart_addr", &g_memstart_read,
+			      &g_memstart_addr, "linear addresses");
+	if (ret) {
+		return ret;
+	}
+	if (g_memstart_addr & 1) {
+		hk_log(HK_LOG_WARN, "memstart_addr is unaligned\n");
+		return -EINVAL;
+	}
+	*out = ((unsigned long)__tag_reset(addr) - PAGE_OFFSET) +
+	       g_memstart_addr;
+	return 0;
+}
+
+static __nocfi noinline int hk_translate(unsigned long addr, unsigned long *out)
+{
 	unsigned long phys;
 	unsigned long pfn;
-	unsigned long voff;
+	unsigned long fn;
 	bool image;
+	int ret;
 
 	image = hk_kernel_image_addr(addr);
 	if (!image && !__is_lm_address(addr) && !is_vmalloc_addr((void *)addr)) {
@@ -538,21 +586,10 @@ static __nocfi noinline int hk_translate(unsigned long addr, unsigned long *out)
 	}
 
 	if (image) {
-		if (!g_kimage_voffset_read) {
-			fn = hk_resolve("kimage_voffset");
-			if (!fn || !hk_addr_valid(fn)) {
-				hk_log(HK_LOG_WARN,
-				       "kimage_voffset not found, image addresses cannot be translated\n");
-				return -ENOENT;
-			}
-			if (copy_from_kernel_nofault(&voff, (void *)fn,
-						     sizeof(voff))) {
-				hk_log(HK_LOG_WARN,
-				       "kimage_voffset unreadable\n");
-				return -EFAULT;
-			}
-			g_kimage_voffset = voff;
-			g_kimage_voffset_read = true;
+		ret = hk_read_u64_sym("kimage_voffset", &g_kimage_voffset_read,
+				      &g_kimage_voffset, "image addresses");
+		if (ret) {
+			return ret;
 		}
 		if (!g_kimage_voffset) {
 			hk_log(HK_LOG_WARN, "kimage_voffset is zero\n");
@@ -563,8 +600,15 @@ static __nocfi noinline int hk_translate(unsigned long addr, unsigned long *out)
 	}
 
 	if (__is_lm_address(addr)) {
+#ifdef HK_NO_PA
+		return hk_translate_lm(addr, out);
+#else
+		if (hk_env_flags() & HK_ENV_F_LM_DIRECT) {
+			return hk_translate_lm(addr, out);
+		}
 		*out = __pa(addr);
 		return 0;
+#endif
 	}
 
 	if (!call_find_vm_area((const void *)addr) && g_find_vm_area) {

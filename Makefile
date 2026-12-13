@@ -20,6 +20,10 @@ ifeq ($(HK_NO_COMPAT),1)
 ccflags-y += -DHK_NO_COMPAT
 endif
 
+ifeq ($(HK_NO_PA),1)
+ccflags-y += -DHK_NO_PA
+endif
+
 ifdef KALLRECON_RAANA
 ccflags-y += -DKALLRECON_RAANA
 endif

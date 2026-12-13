@@ -414,10 +414,15 @@ int hk_env_init(const struct hk_env *env)
 		return ret;
 	if (!in.resolve)
 		return -EINVAL;
-	if ((!!in.alloc_exec) != (!!in.free_exec))
+	if ((!!in.alloc_exec) != (!!in.free_exec)) {
 		return -EINVAL;
-	if (g_cfg.resolve && !READ_ONCE(g_exiting))
+	}
+	if (in.flags & ~HK_ENV_F_LM_DIRECT) {
+		return -EINVAL;
+	}
+	if (g_cfg.resolve && !READ_ONCE(g_exiting)) {
 		return -EALREADY;
+	}
 
 	g_cfg = in;
 	WRITE_ONCE(g_vmalloc_node_range, NULL);
@@ -631,6 +636,11 @@ static unsigned int hk_all_pending(void)
 unsigned int hk_env_pending(void)
 {
 	return hk_all_pending();
+}
+
+u32 hk_env_flags(void)
+{
+	return READ_ONCE(g_cfg.flags);
 }
 
 void hk_env_exit(void)

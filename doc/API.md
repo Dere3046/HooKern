@@ -53,8 +53,12 @@ or both be NULL. when optional callbacks are NULL, `write` falls back to
 the library is a core and a set of groups, and a consumer links the ones it
 uses. the core is `hk` and `hk_ksym`, which everything needs. a consumer
 may include `"hk_api.h"` as the umbrella header or include per group
-headers directly, and pass `HK_LSM=1` for LSM hooks or `HK_NO_COMPAT=1` to
-strip v1 compatibility wrappers.
+headers directly, and pass `HK_LSM=1` for LSM hooks, `HK_NO_COMPAT=1` to
+strip v1 compatibility wrappers, or `HK_NO_PA=1` (`-DHK_NO_PA`) to translate
+linear map addresses directly through resolved `memstart_addr` instead of
+emitting `__pa()` (preventing `kimage_voffset` and `memstart_addr` module
+relocations on older compilers). setting `HK_ENV_F_LM_DIRECT` in
+`hk_env.flags` selects the same resolved linear translation path at runtime.
 
 | group | objects | flag | needs |
 |---|---|---|---|
