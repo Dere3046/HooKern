@@ -268,9 +268,9 @@ void hk_hook_leave(struct hk_hook *h)
 	if (h->flags & (HK_HOOK_F_CALLER_GUARD | HK_HOOK_F_NO_GUARD)) {
 		return;
 	}
-	xa_lock_irqsave(&h->tasks, flags);
-	__xa_erase(&h->tasks, (unsigned long)current);
-	xa_unlock_irqrestore(&h->tasks, flags);
+	local_irq_save(flags);
+	xa_erase(&h->tasks, (unsigned long)current);
+	local_irq_restore(flags);
 }
 
 static int hk_hook_resolve_repl(const struct hk_hook_cfg *in,

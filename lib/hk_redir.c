@@ -177,11 +177,16 @@ void hk_redir_leave(struct hk_redir *r)
 {
 	unsigned long flags;
 
-	if (!r || r->guard != HK_REDIR_GUARD_TASK)
+	if (!r || r->guard != HK_REDIR_GUARD_TASK) {
 		return;
-	xa_lock_irqsave(&r->tasks, flags);
-	__xa_erase(&r->tasks, (unsigned long)current);
-	xa_unlock_irqrestore(&r->tasks, flags);
+	}
+	/*
+	 * Android 5.10 GKI trims __xa_erase out of KMI; xa_erase is
+	 * exported, so disable local irqs around it to preserve irq safety.
+	 */
+	local_irq_save(flags);
+	xa_erase(&r->tasks, (unsigned long)current);
+	local_irq_restore(flags);
 }
 
 #if !defined(HK_NO_KPROBE) && !defined(HK_NO_KRETPROBE)
