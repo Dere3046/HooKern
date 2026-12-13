@@ -74,6 +74,11 @@ struct hk_inline {
 #define HK_INLINE_F_NO_FOLLOW		(1U << 1)
 #define HK_INLINE_F_HAS_KCFI		(1U << 2)
 #define HK_INLINE_F_AUTO_KCFI		(1U << 3)
+#define HK_INLINE_F_NOSAFE_ENTRY	(1U << 4)
+#define HK_INLINE_F_NOSAFE_WRITE	(1U << 5)
+#define HK_INLINE_F_NOSAFE		(HK_INLINE_F_NOSAFE_ENTRY | \
+					 HK_INLINE_F_NOSAFE_WRITE | \
+					 HK_INLINE_F_ALLOW_PAC)
 
 struct hk_inline_cfg {
 	u32 size;

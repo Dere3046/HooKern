@@ -445,6 +445,14 @@ enum hk_hook_state {
 #define HK_HOOK_F_NO_GUARD		(1U << 6)
 #define HK_HOOK_F_PIN_MOD		(1U << 7)
 #define HK_HOOK_F_FALLBACK		(1U << 8)
+#define HK_HOOK_F_NO_FALLBACK		(1U << 9)
+#define HK_HOOK_F_NOSAFE_ENTRY		(1U << 10)
+#define HK_HOOK_F_NOSAFE_WRITE		(1U << 11)
+#define HK_HOOK_F_NOSAFE_PROBE		(1U << 12)
+#define HK_HOOK_F_NOSAFE		(HK_HOOK_F_NOSAFE_ENTRY | \
+					 HK_HOOK_F_NOSAFE_WRITE | \
+					 HK_HOOK_F_NOSAFE_PROBE | \
+					 HK_HOOK_F_ALLOW_PAC)
 ```
 
 policy flags:
@@ -458,6 +466,11 @@ policy flags:
 	HK_HOOK_F_NO_GUARD      kprobe: disable reentrancy guard
 	HK_HOOK_F_PIN_MOD       kprobe: hold THIS_MODULE ref across redirected calls via kretprobe
 	HK_HOOK_F_FALLBACK      try remaining order[] candidates if primary/pick mode fails
+	HK_HOOK_F_NO_FALLBACK   stop after the primary or pick mode without fallback
+	HK_HOOK_F_NOSAFE_ENTRY  bypass inline entry heuristic checks (short, pac, block_map, thunk)
+	HK_HOOK_F_NOSAFE_WRITE  bypass read only page table write prediction on route pick
+	HK_HOOK_F_NOSAFE_PROBE  bypass kprobe blacklist and ftrace pre gates
+	HK_HOOK_F_NOSAFE        combine NOSAFE_ENTRY, NOSAFE_WRITE, NOSAFE_PROBE and ALLOW_PAC
 
 at most one of `TASK_GUARD`, `CALLER_GUARD` and `NO_GUARD` may be set
 (-EINVAL). when `mode` is explicitly `HK_HOOK_INLINE`, `pre`, `ret` and

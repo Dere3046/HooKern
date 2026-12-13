@@ -1297,6 +1297,7 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 	bool br_stub;
 	bool use_compact;
 	bool need_xpac = false;
+	bool nosafe_entry = !!(flags & HK_INLINE_F_NOSAFE_ENTRY);
 	bool owned = false;
 	u32 i;
 	int ret;
@@ -1352,9 +1353,10 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 	}
 
 	br_stub = hk_inline_br_stub(saved, word_count);
-	if (w0 == HK_INS_MOV_X9_LR ||
-	    (hk_is_pad(w0) && have_w1 && w1 == HK_INS_MOV_X9_LR) ||
-	    br_stub) {
+	if (!nosafe_entry &&
+	    (w0 == HK_INS_MOV_X9_LR ||
+	     (hk_is_pad(w0) && have_w1 && w1 == HK_INS_MOV_X9_LR) ||
+	     br_stub)) {
 		ret = -EOPNOTSUPP;
 		goto err;
 	}
@@ -1389,14 +1391,16 @@ static __nocfi int hk_inline_stage(struct hk_inline *h, const char *sym,
 		ret = -EFAULT;
 		goto err;
 	}
-	ret = hk_inline_short(saved, HK_INLINE_ENTRY_MAX);
-	if (ret) {
-		hk_log(HK_LOG_WARN,
-		       "inline %s is shorter than the window, breakpoint route\n",
-		       label);
-		goto err;
+	if (!nosafe_entry) {
+		ret = hk_inline_short(saved, HK_INLINE_ENTRY_MAX);
+		if (ret) {
+			hk_log(HK_LOG_WARN,
+			       "inline %s is shorter than the window, breakpoint route\n",
+			       label);
+			goto err;
+		}
 	}
-	if (detect_pac) {
+	if (detect_pac && !nosafe_entry) {
 		for (i = 0; i < HK_INLINE_ENTRY_MAX; i++) {
 			if (saved[i] == HK_INSN_PACIASP ||
 			    saved[i] == HK_INSN_PACIBSP) {
@@ -2141,6 +2145,27 @@ __nocfi int hk_inline_analyze(const char *sym, unsigned long addr, bool follow,
 		ctx.inst_addr = target + i * 4;
 		ret = hk_relo_inst(&ctx, out->insns[i]);
 		if (ret) {
+			struct hk_relo_ctx cctx;
+			unsigned long caddr = 0;
+			u32 cinsn = 0;
+			u32 pad_pac = 0;
+			bool need_xpac = false;
+
+			if (hk_inline_select_compact(out->insns[0],
+						     out->insns[1], true,
+						     target, &caddr, &cinsn,
+						     &need_xpac, &pad_pac)) {
+				memset(&cctx, 0, sizeof(cctx));
+				cctx.dst = scratch;
+				cctx.src = raw;
+				cctx.inst_addr = caddr;
+				cctx.tramp_start = caddr;
+				cctx.tramp_end = caddr + HK_INLINE_COMPACT_LEN;
+				if (!hk_relo_inst(&cctx, cinsn)) {
+					ctx.count = cctx.count;
+					break;
+				}
+			}
 			out->state = HK_INLINE_UNSUPPORTED;
 			out->reason = "entry operand points into the patched window";
 			return 0;

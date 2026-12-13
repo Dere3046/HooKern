@@ -308,9 +308,15 @@ static bool hk_hook_mode_eligible(const struct hk_hook_cfg *in,
 		    (in->pre || in->ret || in->entry)) {
 			return false;
 		}
-		if (info->route_ok && info->route.block_map &&
+		if (!(in->flags &
+		      (HK_HOOK_F_NOSAFE_ENTRY | HK_HOOK_F_NOSAFE_WRITE)) &&
+		    info->route_ok && info->route.block_map &&
 		    in->write && in->write->slot == HK_SLOT_OWN) {
 			return false;
+		}
+		if (in->flags & HK_HOOK_F_NOSAFE_ENTRY) {
+			return !(info->entry_flags & HK_ENTRY_F_FAULT) &&
+			       info->inline_state != HK_INLINE_UNRESOLVED;
 		}
 		return info->inline_state == HK_INLINE_PLAIN ||
 		       info->inline_state == HK_INLINE_BRANCHED;
@@ -327,6 +333,10 @@ static bool hk_hook_mode_eligible(const struct hk_hook_cfg *in,
 		     in->stub || in->stub_name)) {
 			return false;
 		}
+		if (in->flags & HK_HOOK_F_NOSAFE_PROBE) {
+			return !(info->kp_gates &
+				 (HK_KP_F_NOT_KERNEL | HK_KP_F_UNALIGNED));
+		}
 		return info->kp_state == HK_KPROBE_OK;
 #endif
 	case HK_HOOK_KRETPROBE:
@@ -335,6 +345,10 @@ static bool hk_hook_mode_eligible(const struct hk_hook_cfg *in,
 #else
 		if (!in->ret) {
 			return false;
+		}
+		if (in->flags & HK_HOOK_F_NOSAFE_PROBE) {
+			return !(info->kp_gates &
+				 (HK_KP_F_NOT_KERNEL | HK_KP_F_UNALIGNED));
 		}
 		return info->kp_state == HK_KPROBE_OK;
 #endif
@@ -372,11 +386,17 @@ static int hk_hook_build_candidates(const struct hk_hook_cfg *in,
 
 	if (in->pick) {
 		ret = hk_hook_call_pick(in, &info, &chosen);
-		if (ret)
+		if (ret) {
 			return ret;
-		if (chosen <= HK_HOOK_NONE || chosen >= HK_HOOK_AUTO)
+		}
+		if (chosen <= HK_HOOK_NONE || chosen >= HK_HOOK_AUTO) {
 			return -EINVAL;
+		}
 		cands[n++] = chosen;
+		if (in->flags & HK_HOOK_F_NO_FALLBACK) {
+			*count_out = n;
+			return 0;
+		}
 	}
 
 	if (in->order[0] != HK_HOOK_NONE) {
@@ -392,18 +412,25 @@ static int hk_hook_build_candidates(const struct hk_hook_cfg *in,
 		unsigned int j;
 		bool dup = false;
 
-		if (order[i] == HK_HOOK_NONE || order[i] == HK_HOOK_AUTO)
+		if (order[i] == HK_HOOK_NONE || order[i] == HK_HOOK_AUTO) {
 			continue;
-		for (j = 0; j < n; j++) {
-			if (cands[j] == order[i])
-				dup = true;
 		}
-		if (dup)
+		for (j = 0; j < n; j++) {
+			if (cands[j] == order[i]) {
+				dup = true;
+			}
+		}
+		if (dup) {
 			continue;
-		if (!in->pick && hk_hook_mode_eligible(in, &info, order[i]))
+		}
+		if (!in->pick && hk_hook_mode_eligible(in, &info, order[i])) {
 			cands[n++] = order[i];
-		else if (in->pick && (in->flags & HK_HOOK_F_FALLBACK))
+		} else if (in->pick && (in->flags & HK_HOOK_F_FALLBACK)) {
 			cands[n++] = order[i];
+		}
+		if (in->flags & HK_HOOK_F_NO_FALLBACK) {
+			break;
+		}
 	}
 
 	if (!n)
@@ -439,8 +466,15 @@ static int hk_hook_prepare_inline(struct hk_hook *h,
 		icfg.flags |= HK_INLINE_F_NO_FOLLOW;
 	if (in->flags & HK_HOOK_F_HAS_KCFI)
 		icfg.flags |= HK_INLINE_F_HAS_KCFI;
-	if (in->flags & HK_HOOK_F_AUTO_KCFI)
+	if (in->flags & HK_HOOK_F_AUTO_KCFI) {
 		icfg.flags |= HK_INLINE_F_AUTO_KCFI;
+	}
+	if (in->flags & HK_HOOK_F_NOSAFE_ENTRY) {
+		icfg.flags |= HK_INLINE_F_NOSAFE_ENTRY;
+	}
+	if (in->flags & HK_HOOK_F_NOSAFE_WRITE) {
+		icfg.flags |= HK_INLINE_F_NOSAFE_WRITE;
+	}
 
 	icfg.sym = in->name;
 	icfg.addr = addr;
@@ -804,8 +838,9 @@ static int hk_hook_setup_locked(struct hk_hook *h,
 			}
 			hk_hook_free_locked(h);
 		}
-		if (in->mode != HK_HOOK_AUTO &&
-		    !(in->flags & HK_HOOK_F_FALLBACK)) {
+		if ((in->flags & HK_HOOK_F_NO_FALLBACK) ||
+		    (in->mode != HK_HOOK_AUTO &&
+		     !(in->flags & HK_HOOK_F_FALLBACK))) {
 			break;
 		}
 	}

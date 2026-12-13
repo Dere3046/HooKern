@@ -43,6 +43,14 @@ enum hk_hook_state {
 #define HK_HOOK_F_NO_GUARD		(1U << 6)
 #define HK_HOOK_F_PIN_MOD		(1U << 7)
 #define HK_HOOK_F_FALLBACK		(1U << 8)
+#define HK_HOOK_F_NO_FALLBACK		(1U << 9)
+#define HK_HOOK_F_NOSAFE_ENTRY		(1U << 10)
+#define HK_HOOK_F_NOSAFE_WRITE		(1U << 11)
+#define HK_HOOK_F_NOSAFE_PROBE		(1U << 12)
+#define HK_HOOK_F_NOSAFE		(HK_HOOK_F_NOSAFE_ENTRY | \
+					 HK_HOOK_F_NOSAFE_WRITE | \
+					 HK_HOOK_F_NOSAFE_PROBE | \
+					 HK_HOOK_F_ALLOW_PAC)
 
 typedef int (*hk_hook_pick_fn)(const struct hk_inspect_info *info,
 			       enum hk_hook_mode *out, void *arg);
